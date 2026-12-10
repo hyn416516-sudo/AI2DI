@@ -185,29 +185,34 @@ def _sample_rgb_frames(info: MediaProbeInfo, max_samples: int = 8) -> List[np.nd
             arr = np.asarray(im.convert("RGB"), dtype=np.float64) / 255.0
         return [arr]
 
-    # 等间隔采样少量帧以保持体检极速完成
+    # 等间隔采样少量帧以保持体检极速完成（优先使用 FFmpeg 5.1+ 标准参数 -fps_mode，旧版自动回退 -vsync）
     step = max(1, info.nb_frames // max_samples)
     vf = f"select=not(mod(n\\,{step}))"
-    cmd = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        info.path,
-        "-vf",
-        vf,
-        "-vsync",
-        "vfr",
-        "-frames:v",
-        str(max_samples),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]
-    res = subprocess.run(cmd, capture_output=True)
+
+    def _build_cmd(vfr_flag: str) -> List[str]:
+        return [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            info.path,
+            "-vf",
+            vf,
+            vfr_flag,
+            "vfr",
+            "-frames:v",
+            str(max_samples),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+
+    res = subprocess.run(_build_cmd("-fps_mode"), capture_output=True)
+    if res.returncode != 0 and b"fps_mode" in res.stderr:
+        res = subprocess.run(_build_cmd("-vsync"), capture_output=True)
     if res.returncode != 0 or not res.stdout:
         raise RuntimeError(f"无法采样视频帧进行像素体检: {res.stderr.decode('utf-8', errors='replace')}")
     frame_bytes = info.width * info.height * 3
