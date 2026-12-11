@@ -7,24 +7,24 @@
 ## 1. 公开国际标准与开放规范
 
 - **ASWF / AMPAS ACES**（Academy Color Encoding System，BSD-3-Clause 开放规范）：
-  - ACES 2.0 / 2.1（`aces-core`）：简化 Hellwig 2022 / CAM16 `JMh` 感知外观模型、SSTS（Michaelis-Menten）单级阶调曲线、360° 尖点色域软压缩、AMF v2.0 XML（`urn:ampas:aces:amf:v2.0`）
+  - ACES 2.0 / 2.1（`aces-core`）：简化 Hellwig 2022 / CAM16 `JMh` 感知外观模型、明度轴 $J$ 单遍 SSTS（Michaelis-Menten）阶调曲线与焦点射线尖点色域软压缩、AMF v2.0 XML（`urn:ampas:aces:amf:v2.0`）
   - ACES 1.3 参考色域压缩（AMPAS Reference Gamut Compression）
   - SMPTE ST 2065-1（ACES 2065-1 AP0）、ST 2065-4（OpenEXR ACES 容器标志）、ACEScg / ACEScc（S-2014-003）/ ACEScct（S-2016-001）
 - **ITU-R / IEC / ISO / CIE**：
-  - ITU-R BT.709-6、BT.601、BT.2020-2、BT.2100（PQ / HLG）、BT.2408
+  - ITU-R BT.709-6、BT.601、BT.2020-2、BT.2100（PQ / HLG OETF 与可逆系统 OOTF）、BT.2408（HDR 参考白衔接）
   - IEC 61966-2-1（sRGB）、ISO 22028-2（ROMM / ProPhoto RGB）
-  - CIE 1931 XYZ、CIE 1976 L\*a\*b\*、CIECAM02 / CAM16 / Bradford / Von Kries / Sharp / CMCCAT2000 色适应矩阵
-- **SMPTE / ASC / 文件格式标准**：
-  - SMPTE ST 2084（PQ EOTF）、ST 2086（Mastering Display Color Volume `mdcv`）、ST 12M（BCD 时间码）、ST 268（DPX 2.0 `SDPX`）、ST 377 / MXF CDCI 描述符
+  - CIE 1931 XYZ、CIE 1976 L\*a\*b\*、CIECAM02 / CAM16 / 线性与非线性 Bradford / Von Kries / Sharp / CMCCAT2000 色适应变换
+- **SMPTE / ISO / ASC / 文件格式标准**：
+  - SMPTE ST 2084（PQ EOTF）、ST 2086（Mastering Display Color Volume `mdcv`）、CTA-861.3 / ISO/IEC 14496-12（`clli` Content Light Level Info、QuickTime `gama` / `colr` 盒子）、ST 12-1（NDF / Drop-Frame 丢帧 BCD 时间码）、ST 268（DPX 2.0 `SDPX`）、ST 377 / MXF CDCI 描述符
   - ASC CDL v1.2（American Society of Cinematographers Color Decision List）
   - OpenEXR 2.0 扫描线格式（ASWF 公开文件格式规范）
   - `.cube` 3D LUT 文本格式规范
 
 ## 2. 公开学术论文参考
 
-- **引导滤波与加权引导滤波（GIF / WGIF）**：He et al., *Guided Image Filtering*, IEEE TPAMI 2013；Li et al., *Weighted Guided Image Filtering*, IEEE TIP 2015
-- **BM3D 协同滤波**：Dabov et al., *Image Denoising by Sparse 3-D Transform-Domain Collaborative Filtering*, IEEE TIP 2007
-- **TV-L1 光流求解**：Zach, Pock, Bischof, *A Duality Based Approach for Realtime TV-L1 Optical Flow*, DAGM 2007
+- **引导滤波与加权引导滤波（GIF / Color-GIF / WGIF）**：He et al., *Guided Image Filtering*, IEEE TPAMI 2013；Li et al., *Weighted Guided Image Filtering*, IEEE TIP 2015
+- **BM3D / CBM3D 亮度-色度共享协同滤波**：Dabov et al., *Image Denoising by Sparse 3-D Transform-Domain Collaborative Filtering*, IEEE TIP 2007；Dabov et al., *Color Image Denoising via Sparse 3D Collaborative Filtering with Grouping Constraint in Luminance-Chrominance Space*, IEEE ICIP 2007
+- **由粗到细多尺度金字塔 TV-L1 光流求解**：Zach, Pock, Bischof, *A Duality Based Approach for Realtime TV-L1 Optical Flow*, DAGM 2007
 - **感知色彩空间 JzAzBz**：Safdar et al., *Perceptually uniform color space for image signals including high dynamic range and wide gamut*, Optics Express 2017
 - **6-Simplex 四面体 3D LUT 插值**：Kasson et al., *Performing color space conversions with three-dimensional linear interpolation*, J. Electronic Imaging 1995
 - **TPDF 抖动与蓝噪声频谱整形**：通用数字信号处理与计算机图形学公开算法

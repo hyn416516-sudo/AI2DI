@@ -207,7 +207,10 @@ def chromatic_adaptation_matrix(
     method: str = "BRADFORD",
 ) -> np.ndarray:
     """计算 3x3 线性色适应矩阵 M_CAT = M_A^-1 @ diag(LMS_dst / LMS_src) @ M_A。"""
-    M_A = CAT_MATRICES[method.upper()]
+    m_key = method.upper()
+    if m_key == "BRADFORD_NONLINEAR":
+        m_key = "BRADFORD"
+    M_A = CAT_MATRICES[m_key]
     W_src = xy_to_XYZ(src_wp_xy[0], src_wp_xy[1], 1.0)
     W_dst = xy_to_XYZ(dst_wp_xy[0], dst_wp_xy[1], 1.0)
     lms_src = M_A @ W_src
@@ -221,27 +224,33 @@ def chromatic_adaptation_bradford_nonlinear(
     src_wp_xy: Tuple[float, float],
     dst_wp_xy: Tuple[float, float],
 ) -> np.ndarray:
-    """非线性 Bradford (CIECAM97s / CAT97) 色适应变换。"""
-    xyz = np.asarray(xyz, dtype=np.float64)
+    """非线性 Bradford (CIECAM97s / CAT97) 色适应变换（对调 src_wp_xy/dst_wp_xy 即为精确闭式逆）。"""
+    orig = np.asarray(xyz)
+    work_dtype = np.float32 if orig.dtype == np.float32 else np.float64
+    arr = orig.astype(work_dtype, copy=False)
+    if src_wp_xy == dst_wp_xy:
+        return arr.copy()
     M_BFD = CAT_MATRICES["BRADFORD"]
+    M_BFD_INV = np.linalg.inv(M_BFD)
     W_src = xy_to_XYZ(src_wp_xy[0], src_wp_xy[1], 1.0)
     W_dst = xy_to_XYZ(dst_wp_xy[0], dst_wp_xy[1], 1.0)
 
     rgb_src_w = M_BFD @ W_src
     rgb_dst_w = M_BFD @ W_dst
-    p = (rgb_src_w[2] / rgb_dst_w[2]) ** 0.0834
+    p = float((rgb_src_w[2] / rgb_dst_w[2]) ** 0.0834)
 
-    lms = xyz @ M_BFD.T
-    r = lms[..., 0] * (rgb_dst_w[0] / rgb_src_w[0])
-    g = lms[..., 1] * (rgb_dst_w[1] / rgb_src_w[1])
-    b_norm = lms[..., 2] / rgb_src_w[2]
+    lms = apply_matrix3x3(arr, M_BFD)
+    r = lms[..., 0] * float(rgb_dst_w[0] / rgb_src_w[0])
+    g = lms[..., 1] * float(rgb_dst_w[1] / rgb_src_w[1])
+    b_norm = lms[..., 2] * float(1.0 / rgb_src_w[2])
+    bw_d = float(rgb_dst_w[2])
     b = np.where(
         b_norm >= 0.0,
-        rgb_dst_w[2] * np.power(np.maximum(b_norm, 0.0), p),
-        -rgb_dst_w[2] * np.power(np.maximum(-b_norm, 0.0), p),
+        bw_d * np.power(np.maximum(b_norm, 0.0), p),
+        -bw_d * np.power(np.maximum(-b_norm, 0.0), p),
     )
-    lms_out = np.stack([r, g, b], axis=-1)
-    return lms_out @ np.linalg.inv(M_BFD).T
+    lms_out = np.stack([r, g, b], axis=-1).astype(work_dtype, copy=False)
+    return apply_matrix3x3(lms_out, M_BFD_INV)
 
 
 def rgb_to_rgb_matrix(
@@ -262,16 +271,43 @@ def rgb_to_rgb_matrix(
     return M_dst_inv @ M_cat @ M_src
 
 
+def transform_rgb_gamut(
+    rgb: np.ndarray,
+    src: ColorSpaceDef | str,
+    dst: ColorSpaceDef | str,
+    cat_method: str = "BRADFORD",
+    precomputed_matrix: np.ndarray | None = None,
+) -> np.ndarray:
+    """支持线性 3x3 CAT 与 BRADFORD_NONLINEAR 非线性色适应的通用色域转换。"""
+    if cat_method.upper() == "BRADFORD_NONLINEAR":
+        src_cs = COLOR_SPACES[src.upper()] if isinstance(src, str) else src
+        dst_cs = COLOR_SPACES[dst.upper()] if isinstance(dst, str) else dst
+        if (src_cs.wx, src_cs.wy) != (dst_cs.wx, dst_cs.wy):
+            xyz_src = apply_matrix3x3(rgb, rgb_to_xyz_matrix(src_cs))
+            xyz_dst = chromatic_adaptation_bradford_nonlinear(
+                xyz_src, (src_cs.wx, src_cs.wy), (dst_cs.wx, dst_cs.wy)
+            )
+            return apply_matrix3x3(xyz_dst, xyz_to_rgb_matrix(dst_cs))
+    m = (
+        precomputed_matrix
+        if precomputed_matrix is not None
+        else rgb_to_rgb_matrix(src, dst, cat_method=cat_method)
+    )
+    return apply_matrix3x3(rgb, m)
+
+
 def apply_matrix3x3(rgb: np.ndarray, m: np.ndarray) -> np.ndarray:
-    """对 (..., 3) RGB/XYZ 数组执行精确 3x3 线性变换（规避 macOS Accelerate BLAS 大数组虚假 matmul 浮点告警并提升 3 通道效率）。"""
-    arr = np.asarray(rgb, dtype=np.float64)
+    """对 (..., 3) RGB/XYZ 数组执行精确 3x3 线性变换（保持 float32/float64 原生精度并规避 Accelerate matmul 虚假告警）。"""
+    orig = np.asarray(rgb)
+    dtype = np.float32 if orig.dtype == np.float32 else np.float64
+    arr = orig.astype(dtype, copy=False)
     r = arr[..., 0]
     g = arr[..., 1]
     b = arr[..., 2]
     out = np.empty_like(arr)
-    out[..., 0] = r * m[0, 0] + g * m[0, 1] + b * m[0, 2]
-    out[..., 1] = r * m[1, 0] + g * m[1, 1] + b * m[1, 2]
-    out[..., 2] = r * m[2, 0] + g * m[2, 1] + b * m[2, 2]
+    out[..., 0] = r * float(m[0, 0]) + g * float(m[0, 1]) + b * float(m[0, 2])
+    out[..., 1] = r * float(m[1, 0]) + g * float(m[1, 1]) + b * float(m[1, 2])
+    out[..., 2] = r * float(m[2, 0]) + g * float(m[2, 1]) + b * float(m[2, 2])
     return out
 
 
@@ -459,3 +495,69 @@ def spherical_hsl_to_rgb(hsl: np.ndarray) -> np.ndarray:
     g = z * inv_s3 - x * inv_s6 + y * inv_s2
     b = z * inv_s3 - x * inv_s6 - y * inv_s2
     return np.stack([r, g, b], axis=-1)
+
+
+def estimate_auto_cdl_jzazbz(
+    rgb_lin: np.ndarray,
+    gamut_key: str = "REC709",
+) -> Tuple[
+    Tuple[float, float, float],
+    Tuple[float, float, float],
+    Tuple[float, float, float],
+    float,
+]:
+    """
+    C-8: 利用 JzAzBz 恒定亮度感知空间测算源素材的黑位底偏 (Offset) 与中灰曝光/白平衡微调 (Slope)，
+    生成可供调色师一键加载或参考的智能 ASC CDL Sidecar 参数（不改动母版像素本身）。
+    """
+    arr = np.asarray(rgb_lin, dtype=np.float64)
+    if arr.size == 0 or arr.shape[-1] != 3:
+        return (1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), 1.0
+
+    flat_rgb = np.maximum(arr.reshape(-1, 3), 0.0)
+    # 若像素过多，均匀步进抽样以保持亚毫秒级开销
+    if flat_rgb.shape[0] > 16384:
+        step = max(1, flat_rgb.shape[0] // 16384)
+        flat_rgb = flat_rgb[::step]
+
+    m_to_xyz = rgb_to_xyz_matrix(gamut_key)
+    cdef = COLOR_SPACES[gamut_key.upper()]
+    m_cat_d65 = chromatic_adaptation_matrix(
+        (cdef.wx, cdef.wy), (0.3127, 0.3290), method="BRADFORD"
+    )
+    xyz_100 = apply_matrix3x3(flat_rgb, (m_cat_d65 @ m_to_xyz) * 100.0)
+    jzab = xyz_to_jzazbz(np.maximum(xyz_100, 0.0))
+    jz = jzab[:, 0]
+
+    # 1. 黑位底偏估计: 取 2% 分位极暗部测算浮黑与暗部偏色，温和修正 (限幅 [-0.03, 0.03])
+    p02 = float(np.percentile(jz, 2.0))
+    dark_mask = jz <= max(p02, 1e-6)
+    dark_rgb = np.median(flat_rgb[dark_mask], axis=0) if np.any(dark_mask) else np.zeros(3)
+    offset_vec = np.clip(-0.5 * dark_rgb, -0.03, 0.03)
+
+    # 2. 中灰曝光与灰世界白平衡估计 (基于 JzAzBz 20%..80% 中调区)
+    p20, p80 = np.percentile(jz, [20.0, 80.0])
+    mid_mask = (jz >= p20) & (jz <= max(p80, p20 + 1e-6))
+    if np.any(mid_mask):
+        mid_jzab = np.median(jzab[mid_mask], axis=0)
+        w_ref_jz = float(xyz_to_jzazbz(xy_to_XYZ(0.3127, 0.3290, 18.0))[0])
+        jz_cur = max(float(mid_jzab[0]), 1e-4)
+        # 温和 30% 曝光对齐权重 + 移除 50% 中调色偏 (az, bz)
+        target_jz = jz_cur * 0.7 + w_ref_jz * 0.3
+        neutral_xyz = jzazbz_to_xyz(
+            np.array([[target_jz, mid_jzab[1] * 0.5, mid_jzab[2] * 0.5]])
+        )[0]
+        cur_xyz = jzazbz_to_xyz(
+            np.array([[jz_cur, mid_jzab[1], mid_jzab[2]]])
+        )[0]
+        m_xyz_to_rgb = np.linalg.inv(m_cat_d65 @ m_to_xyz)
+        tgt_rgb = np.maximum(m_xyz_to_rgb @ (neutral_xyz * 0.01), 1e-4)
+        src_rgb = np.maximum(m_xyz_to_rgb @ (cur_xyz * 0.01), 1e-4)
+        slope_vec = np.clip(tgt_rgb / src_rgb, 0.80, 1.25)
+    else:
+        slope_vec = np.ones(3, dtype=np.float64)
+
+    slope = (round(float(slope_vec[0]), 6), round(float(slope_vec[1]), 6), round(float(slope_vec[2]), 6))
+    offset = (round(float(offset_vec[0]), 6), round(float(offset_vec[1]), 6), round(float(offset_vec[2]), 6))
+    return slope, offset, (1.0, 1.0, 1.0), 1.0
+

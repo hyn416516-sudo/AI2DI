@@ -12,24 +12,25 @@
 
 ## English
 
-Convert consumer AI-generated videos and stills (8-bit 4:2:0 MP4, PNG, WebP from generators such as Sora, Veo, Kling, Wan, Runway, Muse, etc.) through a **100% local, offline, deterministic, hallucination-free signal finishing and color-science pipeline** built on **open international cinema standards (ASWF ACES 2.1 / CIE / ITU-R / SMPTE)** into 10/12/16-bit grading-ready intermediate masters (ARRI, RED, Sony, Apple Log 2, DaVinci Wide Gamut, ACES), natively accelerated by **Apple Silicon Metal GPU (100×–120×)** and **Apple VideoToolbox hardware ProRes**.
+Convert consumer AI-generated videos and stills (8-bit 4:2:0 MP4, 8/16-bit PNG/TIFF, EXR, DPX, WebP from generators such as Sora, Veo, Kling, Wan, Runway, Muse, etc.) through a **100% local, offline, deterministic, hallucination-free signal finishing and color-science pipeline** built on **open international cinema standards (ASWF ACES 2.1 / CIE / ITU-R / SMPTE)** into 10/12/16-bit grading-ready intermediate masters (ARRI, RED, Sony, Apple Log 2, DaVinci Wide Gamut, ACES), natively accelerated by **Apple Silicon Metal GPU (100×–120×)** and **Apple VideoToolbox hardware ProRes**.
 
 ### Core Features
 
 - **100% Local Offline, Zero Cloud Cost, Zero Uploads**: Makes no network requests and never uploads unreleased commercial footage.
-- **Pre-DI Signal Sanitization for 8-bit 4:2:0 AI Footage**:
-  - **True 4:2:0 → 4:4:4 Weighted Guided Image Filtering (WGIF) Chroma Reconstruction**: Reads raw un-upsampled Y/Cb/Cr planes directly to suppress chroma bleeding and keying stair-stepping.
-  - **Shadow-Protected Multi-Radius Symmetric 4-Point Debanding**: Breaks up 8-bit banding in skies and gradients while tightening smoothing thresholds in deep shadows to preserve subtle subject contours.
-  - **Bidirectional TV-L1 Proxy Optical Flow + Multi-Hop Temporal NLM Deflicker (`--deflicker`)**: Suppresses frame-to-frame diffusion luminance/chroma flicker and improves effective bit depth in smooth regions.
-  - **128×128 Periodic Blue-Noise TPDF Dithering**: Cleanly locks floating-point tonal reconstruction into 10/12-bit delivery containers.
-- **Native ACES 2.1 Open Standard Support**:
-  - Defaults to **ACES 2.1 Hellwig 2022 / CAM16 `JMh` 360° Hue-Preserving Gamut Compression (`aces21`)**, preventing blue-to-purple skew while remaining analytically invertible.
-  - Dual tone-mapping engines: `--tone-map rational` (default, closed-form invertible with zero round-trip drift) and `--tone-map aces21` (ACES 2.1 SSTS single-stage tone scale).
-  - Includes **Apple Wide Gamut / Apple Log 2 (`apple-log2`)** preset and automatic **ACES 2.1 AMF v2.0 (`.amf`)** metadata sidecar output.
-- **23 Presets × 25 Gamuts × 33 Transfer Curves × 12 Codecs**:
+- **Pre-DI Signal Sanitization for AI Video & 16-bit Stills**:
+  - **True 4:2:0 → 4:4:4 WGIF & 3×3 Color-Guided (`guided_rgb`) Chroma Reconstruction**: Reads raw un-upsampled Y/Cb/Cr planes directly to suppress chroma bleeding, isoluminant red/blue fringing, and keying stair-stepping.
+  - **Shadow-Protected Multi-Radius Symmetric 4-Point Debanding**: Breaks up 8-bit banding in skies and gradients with shared `(dx, dy)` spatial offsets while narrowing smoothing thresholds (`0.25×` floor for `I < 0.12`) to protect subtle dark jawlines and fabric folds without color blotches.
+  - **3-Level Pyramid Bidirectional TV-L1 Optical Flow + Occlusion-Aware Shadow-Protected Temporal NLM Deflicker (`--deflicker`)**: Tracks fast large-displacement motion (`60p → 120p → 240p`), suppresses occlusion ghosting via `3×3` patch SAD and forward/backward consistency, and protects dark contours across frames.
+  - **Optional CBM3D Denoising (`--bm3d-sigma`, Metal GPU + CPU) & Clipped Highlight Reconstruction (`--highlight-reconstruct`)**: Shared-luma block matching with highlight texture protection (`Y > 0.4`), plus single-channel clipped highlight gradient recovery.
+  - **Single-Pass Blue-Noise TPDF Dithering & Direct TV-Range YCbCr Output**: Eliminates `swscale` double-quantization beat patterns, applies ITU-R `[1, 2, 1]/4` co-sited anti-alias chroma downsampling, and injects binary QuickTime/ISOBMFF `colr`, `gama`, `mdcv`, and measured `clli` boxes directly into `.mov` / `.mp4` (with `;` drop-frame timecode & true 16-bit PNG/TIFF/EXR input support).
+- **Native ACES 2.1 & ITU-R BT.2100 Open Standard Support**:
+  - **Single-Pass CAM16 `JMh` Lightness-Axis SSTS + Focal Gamut Compression (`--tone-map aces21`)** and **Hue-Preserving Invertible Rational DRT (`--tone-map rational --sat-preserve`)** with superwhite pole guards for strict CPU/Metal parity.
+  - Automatic zero-shift gamut-compression bypass on subset SDR→SDR transforms (`srgb → adobe-rgb`, `rec709 → p3-d65`), lossless superwhite/negative-toe preservation for camera Log/HDR inputs, reversible ITU-R BT.2100 HLG system OOTF, and normalized `[0, 1]` `STOPS` encoding.
+  - Includes **Apple Wide Gamut / Apple Log 2 (`apple-log2`)**, `BRADFORD_NONLINEAR` CAT, `JzAzBz`-estimated `--auto-cdl` sidecars, XML-escaped `.cdl`/`.amf`, and automatic **ACES 2.1 AMF v2.0 (`.amf`)** sidecars.
+- **23 Presets × 25 Gamuts × 33 Transfer Curves × 12 Codecs (100% Native on Metal GPU & CPU)**:
   - Broadcast SDR (Rec.709 / Rec.709-A / BT.2020 / Display P3 / DCI-P3), 16-bit Print/Photo (Adobe RGB / ProPhoto RGB), HDR (HDR10 1000/4000 nit PQ / P3 PQ / BT.2100 HLG), major cinema camera Logs, and linear ACEScg / ACES 2065-1 OpenEXR.
 - **Apple Silicon Metal GPU 100×+ Native Acceleration**:
-  - On-chip SRAM 2D fused box filters, Function-Constant specialized Mega-Kernels, zero-blit GPU ring pool, and double-buffered async execution.
+  - Strict `float32` imaging precision, precompiled `.metallib` disk cache, zero-copy `readinto` unified-memory ingest, on-chip SRAM 2D fused box filters, Function-Constant specialized Mega-Kernels, on-chip `threadgroup` full-frame `MaxCLL`/`MaxFALL` reduction, and `MetalContextPool` reuse across `batch` runs.
   - Optional `--hw-encode` routes directly to Apple Silicon's dedicated ProRes hardware media engine; seamlessly falls back to NumPy CPU on Linux, Intel Macs, or headless environments.
 
 ### Apple M4 Benchmarks
@@ -70,12 +71,12 @@ python3 -m jioru_ai2di --help
 # 2. Check environment, FFmpeg codecs & Metal GPU status
 jioru-ai2di doctor
 
-# 3. Inspect AI footage signal health
+# 3. Inspect AI footage signal health (triplet burst flicker & bit-depth audit)
 jioru-ai2di inspect ./ai_shot.mp4
 
 # 4. Convert a single clip to 12-bit ProRes 4444 XQ DaVinci Wide Gamut master
 jioru-ai2di convert ./ai_shot.mp4 \
-  --preset dwg-di --codec prores4444xq --deflicker --hw-encode \
+  --preset dwg-di --codec prores4444xq --deflicker --auto-cdl --hw-encode \
   -o ./masters/ai_shot_dwg.mov
 
 # 5. Batch-sanitize an entire folder of AI clips
@@ -135,13 +136,13 @@ Behavior when running `jioru-ai2di convert input.mp4 -o output.mov`:
 | `--input-profile` | `rec709` | ITU-R BT.709 Scene OETF (with linear toe to preserve shadow detail) |
 | `--preset` | `arri-logc4` | Defaults to 12-bit ProRes 4444; use `--preset dwg-di` for general grading |
 | `--backend` / `--hw-encode` | `auto` / `False` | Auto-uses Metal GPU on Apple Silicon; add `--hw-encode` for hardware ProRes |
-| `--chroma-mode` | `auto` (`wgif`) | Automatically enables WGIF luma-guided chroma reconstruction for 4:2:0 sources |
-| `--deband-mode` | `multi_radius` | Shadow-protected 3-radius symmetric 4-point debanding (enabled by default) |
-| `--deflicker` | `False` | Enable `--deflicker` when temporal flicker is detected |
-| `--tone-map` | `rational` | Analytically invertible rational curve; optional `--tone-map aces21` (ACES 2.1 SSTS) |
-| `--gamut-compress` | `aces21` (`none` for `rec709`) | ACES 2.1 JMh hue-preserving gamut compression; optional `aces13` / `rational` / `none` |
+| `--chroma-mode` | `auto` (`wgif`) | Automatically enables WGIF for 4:2:0 sources; optional `guided_rgb` for 3×3 color-guided edge de-fringing |
+| `--deband-mode` | `multi_radius` | Shadow-protected (`0.25×` floor for `I < 0.12`) shared-offset 3-radius symmetric 4-point debanding |
+| `--deflicker` | `False` | Enable 3-level pyramid TV-L1 flow + occlusion-aware shadow-protected temporal NLM when flicker is detected |
+| `--tone-map` / `--sat-preserve` | `rational` / `0.5` | Hue-preserving invertible rational DRT; optional `--tone-map aces21` (single-pass CAM16 JMh SSTS) |
+| `--gamut-compress` | `aces21` (auto `none` on subset SDR) | ACES 2.1 JMh hue-preserving gamut compression; automatically bypassed on subset SDR→SDR for zero color shift |
 | `--rolloff` | `aces_roll_white` | Automatically `none` for SDR→SDR to preserve 1:1 fidelity |
-| Dither & Sidecars | Blue-Noise TPDF + LUT/CDL/Passport | Auto-outputs `.amf` for ACES presets and `--tone-map aces21` |
+| Dither & Sidecars | Single-pass Blue-Noise TPDF + LUT/CDL/Passport | Direct TV-range YCbCr dither, optional `--auto-cdl` (`JzAzBz`), auto `.amf` for ACES presets & `--tone-map aces21` |
 
 ### Security, Compliance, Testing & Contact
 
@@ -151,7 +152,7 @@ Behavior when running `jioru-ai2di convert input.mp4 -o output.mov`:
 - **Research & Contact**: More related research is published at **[jioru.com](https://jioru.com)**. For technical collaboration, research inquiries, or commercial workflow questions, feel free to reach out at **[cto@jioru.com](mailto:cto@jioru.com)**.
 
 ```bash
-# Run the full automated unit test suite (ACES 2.1, 138 preset round-trips, CPU/Metal GPU equivalence)
+# Run the full automated unit test suite (21 tests: 8 regression locks, ACES 2.1, binary container atoms, CPU/Metal equivalence)
 python3 -m unittest discover -s tests -v
 ```
 
@@ -159,7 +160,7 @@ python3 -m unittest discover -s tests -v
 
 ## 简体中文
 
-将消费级 AI 生成视频与静帧（如 Sora / Veo / Kling / Wan / Runway / Muse 导出的 8-bit 4:2:0 MP4、PNG、WebP），经由 **100% 纯本地离线、确定性、零画面幻觉、基于公开国际电影标准（ASWF ACES 2.1 / CIE / ITU-R / SMPTE）** 的信号精修与色彩科学管线，一键转化为可与 ARRI / RED / Sony / Apple Log 2 / ACES 实拍无缝混剪的 10/12/16-bit 专业中间母版，并原生支持 **Apple Silicon Metal GPU 100×~120× 加速** 与 **VideoToolbox 硬件 ProRes 编码**。
+将消费级 AI 生成视频与静帧（如 Sora / Veo / Kling / Wan / Runway / Muse 导出的 8-bit 4:2:0 MP4、8/16-bit PNG/TIFF、EXR、DPX、WebP），经由 **100% 纯本地离线、确定性、零画面幻觉、基于公开国际电影标准（ASWF ACES 2.1 / CIE / ITU-R / SMPTE）** 的信号精修与色彩科学管线，一键转化为可与 ARRI / RED / Sony / Apple Log 2 / ACES 实拍无缝混剪的 10/12/16-bit 专业中间母版，并原生支持 **Apple Silicon Metal GPU 100×~120× 加速** 与 **VideoToolbox 硬件 ProRes 编码**。
 
 > 完整使用手册请见 [docs/MANUAL.md](./docs/MANUAL.md) · AI Agent 技能规范请见 [SKILL.md](./SKILL.md)  
 > 更多相关研究在 **[jioru.com](https://jioru.com)**，欢迎联系 **[cto@jioru.com](mailto:cto@jioru.com)**。
@@ -167,19 +168,20 @@ python3 -m unittest discover -s tests -v
 ### 核心特性
 
 - **100% 本地离线、零费用、零云端上传**：不发起任何网络请求，不消耗云端 API 额度，保护商业项目未公开素材机密。
-- **面向 8-bit 4:2:0 AI 视频的入库前信号清洗（Pre-DI Sanitization）**：
-  - **真 4:2:0 → 4:4:4 亮度引导色度重建（WGIF）**：直读未上采样原始 Y/Cb/Cr 平面，消除彩边渗色与抠像锯齿；
-  - **暗部自适应保护 + 三半径对称四点去色带**：打散天空/墙面 8-bit 断层，同时保护极暗部人物轮廓不被抹平；
-  - **双向 TV-L1 代理光流 + 多跳时域 NLM 去闪烁（`--deflicker`）**：抑制扩散模型帧间亮度/色度闪烁并提升平滑区域有效位深；
-  - **128×128 周期蓝噪声 TPDF 抖动量化**：将浮点重构后的细腻灰阶无损锁入 10/12-bit 工业母版。
-- **全面接入最新 ACES 2.1 开源体系**：
-  - 默认启用 **ACES 2.1 Hellwig 2022 / CAM16 `JMh` 360° 感知等色相色域压缩（`aces21`）**，高饱和蓝/红不偏色、严格可逆；
-  - 支持双色调映射引擎：`--tone-map rational`（默认，严格闭式 0 误差可逆）与 `--tone-map aces21`（ACES 2.1 SSTS 单级阶调曲线）；
-  - 新增 ACES 2.1 **Apple Wide Gamut / Apple Log 2（`apple-log2`）** 预设与标准 **AMF v2.0（`.amf`）** 元数据 Sidecar。
-- **全能覆盖 23 套预设 × 25 色域 × 33 曲线 × 12 封装**：
+- **面向 AI 视频与高色深静帧的入库前信号清洗（Pre-DI Sanitization）**：
+  - **真 4:2:0 → 4:4:4 WGIF 与 `guided_rgb` 三通道协方差引导色度重建**：直读未上采样原始 Y/Cb/Cr 平面，消除彩边渗色、等亮度红蓝边缘串色与抠像锯齿；
+  - **暗部自适应轮廓保护 + 跨通道共享偏移三半径去色带**：打散天空/墙面 8-bit 断层，在 `I < 0.12` 暗部自动收窄门限至最低 `0.25×`，保住人物下颌线与黑衣褶皱且无伪彩斑；
+  - **三层金字塔双向 TV-L1 光流 + 遮挡感知暗部保护时域 NLM 去闪烁（`--deflicker`）**：`60p → 120p → 240p` 大位移追踪 + `3×3` Patch SAD + 前后向闭环遮挡抑制 + 暗部同步锁边；
+  - **支持 Metal/CPU 双端 `CBM3D` 协同去噪（`--bm3d-sigma`）与单通道过曝高光梯度重建（`--highlight-reconstruct`）**；
+  - **直通 TV Range YCbCr 单次蓝噪声 TPDF 抖动 + 二进制 `gama` / `mdcv` / 实测 `clli` 盒子注入**：消除二次量化拍频，兼容 `;` 丢帧时间码与真 16-bit PNG/TIFF/EXR 输入。
+- **全面对齐 ACES 2.1 与 ITU-R BT.2100 国际标准**：
+  - 支持双色调映射引擎：`--tone-map rational`（默认，支持 `--sat-preserve` 可逆保色相高光去饱和与超白极点安全锚定）与 `--tone-map aces21`（单遍 Hellwig CAM16 `JMh` 明度轴 $J$ SSTS 阶调 + 焦点射线色域压缩）；
+  - 子集色域 SDR→SDR（如 `srgb → adobe-rgb`、`rec709 → p3-d65`）自动跳过色域压缩实现零偏色，相机 Log/HDR 保留完整超白与负线性趾部，补齐可逆 BT.2100 HLG 系统 OOTF、`BRADFORD_NONLINEAR` 与基于 `JzAzBz` 的 `--auto-cdl` 智能一级底偏测算；
+  - 内置 **Apple Wide Gamut / Apple Log 2（`apple-log2`）** 预设与标准 XML 转义 **AMF v2.0（`.amf`）** 元数据 Sidecar。
+- **全能覆盖 23 套预设 × 25 色域 × 33 曲线 × 12 封装（Metal GPU & CPU 100% 原生全覆盖）**：
   - 广电 SDR（Rec.709 / Rec.709-A / BT.2020 / Display P3 / DCI-P3）、平面印刷 16-bit（Adobe RGB / ProPhoto RGB）、HDR（HDR10 1000/4000 nit PQ / P3 PQ / BT.2100 HLG）、各大摄影机 Log 与 ACEScg / ACES 2065-1 EXR。
 - **Apple Silicon Metal GPU 100×+ 原生加速**：
-  - 片上 SRAM 2D 融合盒滤波 + Function Constant 特化 Mega-Kernel + 零 Blit GPU 环形池 + 双缓冲异步流水线；
+  - 严守 `float32` 主画质精度、预编译 `.metallib` 磁盘缓存、零拷贝 `readinto` 统一内存读取、片上 SRAM 2D 融合盒滤波、Function Constant 特化 Mega-Kernel、片上 `threadgroup` 全帧 `MaxCLL`/`MaxFALL` 归约与 `batch` 跨任务 `MetalContextPool` 复用；
   - 可选 `--hw-encode` 直通 Apple Silicon 独立 ProRes 硬件媒体引擎，无 GPU 环境自动平滑回退 NumPy CPU。
 
 ### Apple M4 实测性能
@@ -220,12 +222,12 @@ python3 -m jioru_ai2di --help
 # 2. 环境与硬件加速自检
 jioru-ai2di doctor
 
-# 3. 对 AI 素材做信号体检
+# 3. 对 AI 素材做信号体检（含 16 帧突发闪烁与位深审计）
 jioru-ai2di inspect ./ai_shot.mp4
 
-# 4. 单条转换为 12-bit ProRes 4444 XQ 达芬奇通用母版（全功能 + Metal + 硬件 ProRes）
+# 4. 单条转换为 12-bit ProRes 4444 XQ 达芬奇通用母版（全功能 + 智能 CDL + Metal + 硬件 ProRes）
 jioru-ai2di convert ./ai_shot.mp4 \
-  --preset dwg-di --codec prores4444xq --deflicker --hw-encode \
+  --preset dwg-di --codec prores4444xq --deflicker --auto-cdl --hw-encode \
   -o ./masters/ai_shot_dwg.mov
 
 # 5. 批量清洗整个文件夹的 AI 视频
@@ -285,13 +287,13 @@ jioru-ai2di convert shot.mp4 --target-gamut P3_D65 --target-transfer GAMMA_22 --
 | `--input-profile` | `rec709` | ITU-R BT.709 Scene OETF（含暗部线性趾部，保护暗部细节） |
 | `--preset` | `arri-logc4` | 默认 12-bit ProRes 4444；通用调色推荐 `--preset dwg-di` |
 | `--backend` / `--hw-encode` | `auto` / `False` | Apple Silicon 自动用 Metal GPU；追加 `--hw-encode` 启用硬件 ProRes |
-| `--chroma-mode` | `auto` (`wgif`) | 4:2:0 自动启用 WGIF 亮度引导色度重建 |
-| `--deband-mode` | `multi_radius` | 暗部自适应保护三半径对称四点去色带（默认开启） |
-| `--deflicker` | `False` | 闪烁明显时手动开启 `--deflicker` |
-| `--tone-map` | `rational` | 严格闭式可逆有理曲线；可选 `--tone-map aces21`（ACES 2.1 SSTS） |
-| `--gamut-compress` | `aces21`（`rec709` 为 `none`） | ACES 2.1 JMh 感知等色相色域压缩；可选 `aces13` / `rational` / `none` |
+| `--chroma-mode` | `auto` (`wgif`) | 4:2:0 自动启用 WGIF；可选 `guided_rgb` 三通道协方差引导消除等亮度红蓝串色 |
+| `--deband-mode` | `multi_radius` | 暗部自适应保护（`I < 0.12` 最低 `0.25×`）+ 跨通道共享偏移三半径去色带 |
+| `--deflicker` | `False` | 闪烁明显时开启三层金字塔双向 TV-L1 光流 + 遮挡感知暗部保护时域 NLM |
+| `--tone-map` / `--sat-preserve` | `rational` / `0.5` | 可逆保色相有理 DRT；可选 `--tone-map aces21`（单遍 CAM16 JMh SSTS） |
+| `--gamut-compress` | `aces21`（子集 SDR 自动 `none`） | ACES 2.1 JMh 感知等色相色域压缩；子集 SDR→SDR 自动跳过实现零偏色 |
 | `--rolloff` | `aces_roll_white` | SDR→SDR 自动为 `none` 保持 1:1 忠实度 |
-| 抖动与 Sidecar | 蓝噪声 TPDF + LUT/CDL/护照开启 | ACES 预设与 `--tone-map aces21` 自动输出 `.amf` |
+| 抖动与 Sidecar | 单次蓝噪声 TPDF + LUT/CDL/护照 | 直通 TV Range YCbCr 抖动，可选 `--auto-cdl`（`JzAzBz`），ACES 自动输出 `.amf` |
 
 ### 安全、合规、测试与联系
 
@@ -301,6 +303,6 @@ jioru-ai2di convert shot.mp4 --target-gamut P3_D65 --target-transfer GAMMA_22 --
 - **更多研究与联系**：更多相关研究在 **[jioru.com](https://jioru.com)**，欢迎联系 **[cto@jioru.com](mailto:cto@jioru.com)**。
 
 ```bash
-# 运行全套自动化单元测试（含 ACES 2.1、138 组预设往返、CPU/Metal GPU 数值等价校验）
+# 运行全套自动化单元测试（21 项测试：8 大刚性保护红线锁、ACES 2.1、二进制容器原子校验与 CPU/Metal 等价）
 python3 -m unittest discover -s tests -v
 ```

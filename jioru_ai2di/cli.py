@@ -37,7 +37,7 @@ from .writers import load_cube_lut, write_cube_lut
 
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".mxf", ".avi"}
-_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".exr", ".dpx"}
 _CODEC_OUT_EXT = {
     "prores4444": ".mov",
     "prores4444xq": ".mov",
@@ -405,8 +405,10 @@ def _build_config_from_args(args: argparse.Namespace) -> PipelineConfig:
         deflicker=args.deflicker,
         deflicker_radius=args.deflicker_radius,
         bm3d_sigma=args.bm3d_sigma,
+        highlight_reconstruct=args.highlight_reconstruct,
         rolloff_mode=args.rolloff,
         tone_map=args.tone_map,
+        sat_preserve=args.sat_preserve,
         src_max_nits=args.src_max_nits,
         hdr_diffuse_nits=args.hdr_diffuse_nits,
         gamut_compress=args.gamut_compress,
@@ -420,6 +422,7 @@ def _build_config_from_args(args: argparse.Namespace) -> PipelineConfig:
         emit_lut=not args.no_lut,
         lut_size=args.lut_size,
         emit_cdl=not args.no_cdl,
+        auto_cdl=args.auto_cdl,
         emit_amf=True if args.emit_amf else (False if args.no_amf else None),
         emit_passport=not args.no_passport,
         verify_roundtrip=not args.no_verify,
@@ -510,45 +513,46 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     fail_count = 0
     total_frames = 0
 
-    for idx, src_path in enumerate(candidates, start=1):
-        if is_seq:
-            target_out = out_dir / f"{src_path.stem}_{preset.id}"
-            exists = target_out.exists() and any(target_out.iterdir())
-        else:
-            ext = _CODEC_OUT_EXT.get(codec, ".mov")
-            target_out = out_dir / f"{src_path.stem}_{preset.id}{ext}"
-            exists = target_out.exists()
+    with mb.MetalContextPool() as metal_pool:
+        for idx, src_path in enumerate(candidates, start=1):
+            if is_seq:
+                target_out = out_dir / f"{src_path.stem}_{preset.id}"
+                exists = target_out.exists() and any(target_out.iterdir())
+            else:
+                ext = _CODEC_OUT_EXT.get(codec, ".mov")
+                target_out = out_dir / f"{src_path.stem}_{preset.id}{ext}"
+                exists = target_out.exists()
 
-        if args.skip_existing and exists:
-            skip_count += 1
-            results.append({"input": str(src_path), "output": str(target_out), "status": "skipped"})
+            if args.skip_existing and exists:
+                skip_count += 1
+                results.append({"input": str(src_path), "output": str(target_out), "status": "skipped"})
+                if not args.json and not args.quiet:
+                    print(f"[{idx}/{len(candidates)}] 跳过已存在: {src_path.name}", file=sys.stderr)
+                continue
+
             if not args.json and not args.quiet:
-                print(f"[{idx}/{len(candidates)}] 跳过已存在: {src_path.name}", file=sys.stderr)
-            continue
-
-        if not args.json and not args.quiet:
-            print(f"[{idx}/{len(candidates)}] 正在处理: {src_path.name} -> {target_out.name}", file=sys.stderr)
-        try:
-            passport = convert_ai_to_di(src_path, target_out, cfg)
-            ok_count += 1
-            frames = int(passport["outputs"]["frames_written"])
-            total_frames += frames
-            results.append(
-                {
-                    "input": str(src_path),
-                    "output": str(target_out),
-                    "status": "ok",
-                    "frames": frames,
-                    "elapsed_sec": passport["pipeline"]["elapsed_sec"],
-                    "effective_fps": passport["pipeline"]["effective_fps"],
-                    "backend": passport["pipeline"]["compute_backend"],
-                }
-            )
-        except Exception as exc:
-            fail_count += 1
-            results.append({"input": str(src_path), "output": str(target_out), "status": "failed", "error": str(exc)})
-            if not args.continue_on_error:
-                raise
+                print(f"[{idx}/{len(candidates)}] 正在处理: {src_path.name} -> {target_out.name}", file=sys.stderr)
+            try:
+                passport = convert_ai_to_di(src_path, target_out, cfg, metal_pool=metal_pool)
+                ok_count += 1
+                frames = int(passport["outputs"]["frames_written"])
+                total_frames += frames
+                results.append(
+                    {
+                        "input": str(src_path),
+                        "output": str(target_out),
+                        "status": "ok",
+                        "frames": frames,
+                        "elapsed_sec": passport["pipeline"]["elapsed_sec"],
+                        "effective_fps": passport["pipeline"]["effective_fps"],
+                        "backend": passport["pipeline"]["compute_backend"],
+                    }
+                )
+            except Exception as exc:
+                fail_count += 1
+                results.append({"input": str(src_path), "output": str(target_out), "status": "failed", "error": str(exc)})
+                if not args.continue_on_error:
+                    raise
 
     elapsed_total = round(time.perf_counter() - t_all, 3)
     summary = {
@@ -598,12 +602,18 @@ def _cmd_lut(args: argparse.Namespace) -> int:
     preset = TARGET_PRESETS[args.preset]
     if preset.is_linear_scene:
         raise ValueError("线性 EXR 预设请使用 OCIO/矩阵直接线性处理，.cube LUT 仅适用于归一化 [0,1] Log/SDR/HDR 预设。")
+    eff_rolloff = (
+        "none"
+        if (inp.encoding_kind == "display_sdr" and preset.encoding_kind == "display_sdr" and args.rolloff == "aces_roll_white")
+        else args.rolloff
+    )
     core = ColorTransformCore(
         inp,
         preset,
         src_max_nits=args.src_max_nits or preset.default_src_max_nits,
-        rolloff_mode=args.rolloff,
+        rolloff_mode=eff_rolloff,
         tone_map=args.tone_map,
+        sat_preserve=args.sat_preserve,
         gamut_compress=args.gamut_compress,
         cat_method=args.cat,
     )
@@ -698,7 +708,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     if not args.deflicker:
         for i in range(cpu_frames):
             y_u8, cb_u8, cr_u8 = frames_420[i]
-            Yf, Cbh, Crh = fin.normalize_yuv_planes(y_u8, cb_u8, cr_u8, bit_depth=8, full_range=False)
+            Yf, Cbh, Crh = fin.normalize_yuv_planes(y_u8, cb_u8, cr_u8, bit_depth=8, full_range=False, dtype=np.float32)
             Y4, Cb4, Cr4 = fin.reconstruct_420_to_444_guided(Yf, Cbh, Crh, radius=2, eps=1e-4, use_wgif=True)
             rgb = fin.ycbcr_to_rgb(Y4, Cb4, Cr4, matrix="BT709")
             rgb = fin.multi_radius_stochastic_deband(rgb, radii=(6, 12, 18), thresholds=(0.010, 0.015, 0.020), seed=1234 + i * 31)
@@ -708,7 +718,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         yuv_list = []
         for i in range(cpu_frames):
             y_u8, cb_u8, cr_u8 = frames_420[i]
-            Yf, Cbh, Crh = fin.normalize_yuv_planes(y_u8, cb_u8, cr_u8, bit_depth=8, full_range=False)
+            Yf, Cbh, Crh = fin.normalize_yuv_planes(y_u8, cb_u8, cr_u8, bit_depth=8, full_range=False, dtype=np.float32)
             Y4, Cb4, Cr4 = fin.reconstruct_420_to_444_guided(Yf, Cbh, Crh, radius=2, eps=1e-4, use_wgif=True)
             rgb = fin.ycbcr_to_rgb(Y4, Cb4, Cr4, matrix="BT709")
             rgb = fin.multi_radius_stochastic_deband(rgb, radii=(6, 12, 18), thresholds=(0.010, 0.015, 0.020), seed=1234 + i * 31)
@@ -750,9 +760,13 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
                     drt_c2=transform.drt_params.c2,
                     drt_c3=transform.drt_params.c3,
                     drt_contrast=transform.drt_params.contrast,
+                    drt_sat_preserve=transform.drt_params.sat_preserve,
+                    drt_dst_max=transform.drt_params.dst_max,
                     hdr_diffuse_nits=transform.hdr_diffuse_nits,
                     hlg_peak_scale=transform.hlg_peak_scale,
+                    hlg_peak_nits=transform.hlg_peak_nits,
                     inp_peak_scale=max(inp.peak_nits / 100.0, 1.0),
+                    inp_peak_nits=transform.inp_peak_nits,
                     m_src_to_dst=transform.m_src_to_dst,
                     tone_map_mode=transform.tone_map,
                     aces2_g=transform.aces21_ts_params.g,
@@ -869,21 +883,23 @@ def _add_convert_option_groups(p: argparse.ArgumentParser) -> None:
     g_color.add_argument("--preset", default="arri-logc4", choices=list(TARGET_PRESETS.keys()), help="目标 DI/HDR/印刷预设（23 套可选，默认 arri-logc4；通用调色推荐 dwg-di）")
     g_color.add_argument("--target-gamut", default=None, choices=sorted(cs.COLOR_SPACES.keys()), help="自由覆盖目标色域（25 种公开标准色域，含 APPLE_WIDE_GAMUT）")
     g_color.add_argument("--target-transfer", default=None, choices=sorted(tf.TRANSFER_REGISTRY.keys()), help="自由覆盖目标传递曲线（33 种正逆曲线）")
-    g_color.add_argument("--cat", default="BRADFORD", choices=["BRADFORD", "CAT02", "CAT16", "VON_KRIES", "SHARP", "CMCCAT2000", "BIANCO2010", "XYZ_SCALING"], help="白点色适应矩阵（默认 BRADFORD）")
+    g_color.add_argument("--cat", default="BRADFORD", choices=["BRADFORD", "BRADFORD_NONLINEAR", "CAT02", "CAT16", "VON_KRIES", "SHARP", "CMCCAT2000", "BIANCO2010", "XYZ_SCALING"], help="白点色适应矩阵（默认 BRADFORD；可选 BRADFORD_NONLINEAR 非线性 Bradford）")
 
     g_fix = p.add_argument_group("2. 视觉精修与信号修复")
-    g_fix.add_argument("--chroma-mode", default="auto", choices=["auto", "wgif", "guided", "cosited", "direct"], help="4:2:0->4:4:4 色度重建模式（默认 auto=WGIF 亮度引导重建）")
+    g_fix.add_argument("--chroma-mode", default="auto", choices=["auto", "wgif", "guided", "guided_rgb", "cosited", "direct"], help="4:2:0->4:4:4 色度重建模式（默认 auto=WGIF 亮度引导；guided_rgb=三通道协方差彩边抑制）")
     g_fix.add_argument("--wgif-radius", type=int, default=2, help="WGIF 引导滤波窗口半径（默认 2）")
     g_fix.add_argument("--wgif-eps", type=float, default=1e-4, help="WGIF 正则项（默认 1e-4）")
     g_fix.add_argument("--deband-mode", default="multi_radius", choices=["multi_radius", "single_radius", "none"], help="去色带算法（默认 multi_radius 暗部保护三半径对称四点）")
     g_fix.add_argument("--no-deband", action="store_true", help="禁用去色带")
-    g_fix.add_argument("--deflicker", action="store_true", help="启用双向 TV-L1 光流 + 多跳时域 NLM 去闪烁与位深增强")
+    g_fix.add_argument("--deflicker", action="store_true", help="启用三层金字塔双向 TV-L1 光流 + 暗部保护时域 NLM 去闪烁")
     g_fix.add_argument("--deflicker-radius", type=int, default=1, help="时域滑窗单侧半径（默认 1=3帧，Metal 支持上限 2=5帧）")
-    g_fix.add_argument("--bm3d-sigma", type=float, default=0.0, help="可选 BM3D 空域协同去噪强度（0=关闭，建议 0.01~0.025，仅 CPU）")
+    g_fix.add_argument("--bm3d-sigma", type=float, default=0.0, help="可选 CBM3D 亮度共享协同去噪强度（0=关闭，建议 0.01~0.025，支持 Metal GPU 与 CPU）")
+    g_fix.add_argument("--highlight-reconstruct", action="store_true", help="启用单通道过曝高光梯度重建（利用未饱和通道细节修复 AI 死白边缘）")
 
     g_tm = p.add_argument_group("3. 色调映射、色域压缩与高光控制")
-    g_tm.add_argument("--tone-map", default="rational", choices=["rational", "aces21"], help="正逆色调映射引擎（默认 rational 精确解析曲线；可选 aces21 启用 ACES 2.1 SSTS）")
-    g_tm.add_argument("--gamut-compress", default=None, choices=["aces21", "aces13", "rational", "none"], help="色域软压缩算法（默认随预设启用 aces21=ACES 2.1 JMh 感知等色相压缩）")
+    g_tm.add_argument("--tone-map", default="rational", choices=["rational", "aces21"], help="正逆色调映射引擎（默认 rational 精确解析曲线；可选 aces21 启用 ACES 2.1 单遍 JMh 阶调）")
+    g_tm.add_argument("--sat-preserve", type=float, default=0.5, help="rational 色调映射高光保色相/向参考白去饱和混合比例（0..1，默认 0.5）")
+    g_tm.add_argument("--gamut-compress", default=None, choices=["aces21", "aces13", "rational", "none"], help="色域软压缩算法（默认随预设自动判定；子集 SDR->SDR 自动跳过零偏色）")
     g_tm.add_argument("--rolloff", default="aces_roll_white", choices=["aces_roll_white", "soft_knee", "none"], help="高光硬裁切柔化（默认 aces_roll_white；SDR->SDR 自动保持 1:1 none）")
     g_tm.add_argument("--src-max-nits", type=float, default=None, help="HDR/Log 展宽峰值亮度 nit（如 1000.0 或 4000.0）")
     g_tm.add_argument("--hdr-diffuse-nits", type=float, default=100.0, help="PQ 参考白亮度 nit（默认 100.0；广电 BT.2408 可设 203.0）")
@@ -895,13 +911,14 @@ def _add_convert_option_groups(p: argparse.ArgumentParser) -> None:
     g_enc.add_argument("--hw-encode", action="store_true", help="启用 Apple VideoToolbox 硬件 ProRes 编码器 (prores_videotoolbox)")
     g_enc.add_argument("--full-range", action="store_true", help="强制将输入 YUV 视为 Full Range (0..255)")
     g_enc.add_argument("--video-range", action="store_true", help="强制将输入 YUV 视为 Video Range (16..235)")
-    g_enc.add_argument("--timecode", default="01:00:00:00", help="起始 SMPTE 时间码（默认 01:00:00:00）")
+    g_enc.add_argument("--timecode", default="01:00:00:00", help="起始 SMPTE 时间码（默认 01:00:00:00；29.97/59.94 支持 ';' 丢帧格式）")
     g_enc.add_argument("--no-audio", action="store_true", help="不透传源音频")
 
     g_sc = p.add_argument_group("5. 配套交付件 (Sidecars) 与质检")
     g_sc.add_argument("--no-lut", action="store_true", help="不生成监看还原 .cube 3D LUT")
     g_sc.add_argument("--lut-size", type=int, default=33, help=".cube 3D LUT 网格尺寸（默认 33）")
     g_sc.add_argument("--no-cdl", action="store_true", help="不生成 ASC CDL XML")
+    g_sc.add_argument("--auto-cdl", action="store_true", help="基于 JzAzBz 恒定亮度空间自动测算底偏与中灰曝光写入 .cdl Sidecar（不改动母版像素）")
     g_sc.add_argument("--emit-amf", action="store_true", help="强制生成 ACES 2.1 AMF (.amf) 元数据文件")
     g_sc.add_argument("--no-amf", action="store_true", help="不生成 ACES 2.1 AMF 元数据文件")
     g_sc.add_argument("--no-passport", action="store_true", help="不生成 JSON 色彩护照")
@@ -1054,9 +1071,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_lut.add_argument("--direction", default="restore", choices=["restore", "forward"], help="restore=DI->Display 监看还原 LUT；forward=Display->DI 转换 LUT")
     p_lut.add_argument("--rolloff", default="aces_roll_white", choices=["aces_roll_white", "soft_knee", "none"])
     p_lut.add_argument("--tone-map", default="rational", choices=["rational", "aces21"])
+    p_lut.add_argument("--sat-preserve", type=float, default=0.5, help="rational 色调映射高光保色相混合比例（默认 0.5）")
     p_lut.add_argument("--src-max-nits", type=float, default=None)
     p_lut.add_argument("--gamut-compress", default=None, choices=["aces21", "aces13", "rational", "none"])
-    p_lut.add_argument("--cat", default="BRADFORD")
+    p_lut.add_argument("--cat", default="BRADFORD", choices=["BRADFORD", "BRADFORD_NONLINEAR", "CAT02", "CAT16", "VON_KRIES", "SHARP", "CMCCAT2000", "BIANCO2010", "XYZ_SCALING"])
     p_lut.add_argument("--size", type=int, default=33)
     p_lut.add_argument("-o", "--out", required=True, help="输出 .cube 文件路径")
     p_lut.add_argument("--json", action="store_true")

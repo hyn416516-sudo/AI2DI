@@ -26,16 +26,23 @@ from . import finishing as fin
 from . import metal_backend as mb
 from . import transfer_functions as tf
 from . import vision_compute as vc
-from .inspect import MediaProbeInfo, estimate_banding_index, probe_media
+from .inspect import (
+    MediaProbeInfo,
+    decode_still_image_float,
+    estimate_banding_index,
+    probe_media,
+)
 from .presets import (
     INPUT_PROFILES,
     SUPPORTED_CODECS,
     TARGET_PRESETS,
     InputProfile,
     TargetPreset,
+    resolve_default_gamut_compress,
 )
 from .writers import (
     FFmpegMasterWriter,
+    inject_qt_video_sample_atoms,
     write_aces_amf_xml,
     write_asc_cdl_xml,
     write_cube_lut,
@@ -44,6 +51,7 @@ from .writers import (
     write_json_passport,
     write_rgb16_image,
 )
+import threading
 
 
 @dataclass
@@ -53,7 +61,7 @@ class PipelineConfig:
     target_gamut_override: Optional[str] = None     # 自定义覆盖 25 种色域
     target_transfer_override: Optional[str] = None  # 自定义覆盖 33 种传递函数
     codec: Optional[str] = None
-    chroma_mode: str = "auto"         # "auto" | "wgif" | "guided" | "cosited" | "direct"
+    chroma_mode: str = "auto"         # "auto" | "wgif" | "guided" | "guided_rgb" | "cosited" | "direct"
     wgif_radius: int = 2
     wgif_eps: float = 1e-4
     deband: bool = True
@@ -61,20 +69,23 @@ class PipelineConfig:
     deflicker: bool = False
     deflicker_radius: int = 1
     bm3d_sigma: float = 0.0
+    highlight_reconstruct: bool = False    # V-5: 未饱和通道梯度引导过曝高光重建
     rolloff_mode: str = "aces_roll_white"  # "aces_roll_white" | "soft_knee" | "none"
     tone_map: str = "rational"             # "rational" | "aces21"
+    sat_preserve: float = 0.5              # C-3: 有理色调映射可逆保色相高光去饱和混合 [0, 1]
     src_max_nits: Optional[float] = None   # HDR/Log 峰值 nit（默认沿用 preset）
-    hdr_diffuse_nits: float = 100.0        # PQ 参考白亮度（100.0 影院基准，或 203.0 BT.2408 广电基准）
+    hdr_diffuse_nits: float = 100.0        # PQ/HLG 参考白亮度（100.0 影院基准，或 203.0 BT.2408 广电基准）
     gamut_compress: Optional[str] = None   # "aces21" | "aces13" | "rational" | "none"
-    cat_method: str = "BRADFORD"
+    cat_method: str = "BRADFORD"           # 含 BRADFORD_NONLINEAR (C-8)
     dither: bool = True
     dither_bit_depth: Optional[int] = None
     full_range_input: Optional[bool] = None
-    timecode: str = "01:00:00:00"
+    timecode: str = "01:00:00:00"          # 支持 HH:MM:SS:FF 与 SMPTE ST 12-1 丢帧 HH:MM:SS;FF
     keep_audio: bool = True
     emit_lut: bool = True
     lut_size: int = 33
     emit_cdl: bool = True
+    auto_cdl: bool = False                 # C-8: 基于 JzAzBz 自动测算初始黑位/曝光写入 .cdl
     emit_amf: Optional[bool] = None        # None=ACES 预设或 --tone-map aces21 自动输出 .amf
     emit_passport: bool = True
     verify_roundtrip: bool = True
@@ -83,21 +94,58 @@ class PipelineConfig:
     hw_encode: bool = False  # Apple Silicon VideoToolbox 硬件 ProRes 编码
 
 
-def _parse_timecode(tc: str) -> Tuple[int, int, int, int]:
+def _parse_timecode(tc: str) -> Tuple[Tuple[int, int, int, int], bool]:
+    """M-6: 解析 SMPTE 时间码并返回 ((HH, MM, SS, FF), is_drop_frame)。"""
+    is_df = ";" in tc
     parts = tc.replace(";", ":").split(":")
     if len(parts) != 4:
-        return (1, 0, 0, 0)
-    return (int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]))
+        return (1, 0, 0, 0), False
+    return (int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])), is_df
 
 
 def _increment_timecode(
-    base: Tuple[int, int, int, int], frame_offset: int, fps: float
+    base: Tuple[int, int, int, int],
+    frame_offset: int,
+    fps: float,
+    drop_frame: bool = False,
 ) -> Tuple[int, int, int, int]:
-    fps_i = max(1, int(round(fps)))
+    """
+    M-6: SMPTE ST 12-1 帧递增时间码计算:
+    - 非丢帧 (NDF): 标准模 nominal_fps 进位；
+    - 丢帧 (DF, 29.97 / 59.94 fps): 每分钟起始（除整 10 分钟 00/10/20/30/40/50 外）跳过前 2 帧（29.97）或 4 帧（59.94）。
+    """
+    fps_nom = max(1, int(round(fps)))
     h, m, s, f = base
-    total = (((h * 60 + m) * 60 + s) * fps_i) + f + frame_offset
-    ff = total % fps_i
-    total //= fps_i
+    if drop_frame and fps_nom in (30, 60):
+        drop_n = 2 if fps_nom == 30 else 4
+        fps_min = fps_nom * 60 - drop_n
+        fps_10m = fps_min * 10 + drop_n
+        total_minutes = 60 * h + m
+        base_frames = (
+            fps_nom * 3600 * h
+            + fps_nom * 60 * m
+            + fps_nom * s
+            + f
+            - drop_n * (total_minutes - total_minutes // 10)
+        )
+        cur = max(0, base_frames + frame_offset)
+        d = cur // fps_10m
+        mod = cur % fps_10m
+        if mod < drop_n:
+            cur_adj = cur + drop_n * 9 * d
+        else:
+            cur_adj = cur + drop_n * 9 * d + drop_n * ((mod - drop_n) // fps_min)
+        ff = cur_adj % fps_nom
+        cur_adj //= fps_nom
+        ss = cur_adj % 60
+        cur_adj //= 60
+        mm = cur_adj % 60
+        hh = (cur_adj // 60) % 24
+        return (hh, mm, ss, ff)
+
+    total = (((h * 60 + m) * 60 + s) * fps_nom) + f + frame_offset
+    ff = total % fps_nom
+    total //= fps_nom
     ss = total % 60
     total //= 60
     mm = total % 60
@@ -144,7 +192,6 @@ def resolve_effective_preset(cfg: PipelineConfig) -> TargetPreset:
         raise ValueError(f"未知 target_transfer: {transfer}")
 
     kind = _infer_encoding_kind(transfer)
-    # 推导合理的 NCLC 提示
     prim_code = 1 if gamut == "REC709" else (9 if gamut == "REC2020" else (12 if gamut == "P3_D65" else (11 if gamut == "P3_DCI" else 2)))
     trc_code = (
         16
@@ -170,9 +217,9 @@ def resolve_effective_preset(cfg: PipelineConfig) -> TargetPreset:
 class ColorTransformCore:
     """
     通用全向可逆色彩变换核，自动识别 4 种物理转换模式:
-    - sdr_to_scene  : Display SDR -> Camera Log / ACES / HDR10 PQ / BT.2100 HLG (解析有理或 ACES 2.1 SSTS 逆展宽)
-    - sdr_to_sdr    : Display SDR -> Rec.709 / BT.2020 SDR / P3 / Adobe RGB / ProPhoto RGB (1:1 亮度保持)
-    - scene_to_sdr  : Camera Log / HDR / Linear -> Display SDR (解析有理或 ACES 2.1 SSTS 正向色调映射)
+    - sdr_to_scene  : Display SDR -> Camera Log / ACES / HDR10 PQ / BT.2100 HLG
+    - sdr_to_sdr    : Display SDR -> Rec.709 / BT.2020 SDR / P3 / Adobe RGB / ProPhoto RGB (C-1 子集色域零压缩 1:1 忠实)
+    - scene_to_sdr  : Camera Log / HDR / Linear -> Display SDR
     - scene_to_scene: Log / HDR / ACES 之间场景线性直接互转
     """
 
@@ -183,21 +230,19 @@ class ColorTransformCore:
         *,
         src_max_nits: float | None = None,
         hdr_diffuse_nits: float = 100.0,
-        rolloff_mode: str = "aces_roll_white",
+        rolloff_mode: Optional[str] = None,
         tone_map: str = "rational",
+        sat_preserve: float = 0.5,
         gamut_compress: Optional[str] = None,
         cat_method: str = "BRADFORD",
     ) -> None:
         self.inp = inp
         self.preset = preset
         self.hdr_diffuse_nits = float(hdr_diffuse_nits)
-        self.rolloff_mode = rolloff_mode
         if tone_map not in ("rational", "aces21"):
             raise ValueError(f"不支持的 tone_map: {tone_map}（可选 rational | aces21）")
         self.tone_map = tone_map
-        self.gamut_compress = (
-            preset.gamut_compress if gamut_compress is None else gamut_compress
-        )
+        self.sat_preserve = float(np.clip(sat_preserve, 0.0, 1.0))
         self.cat_method = cat_method
 
         src_is_sdr = inp.encoding_kind == "display_sdr"
@@ -215,31 +260,65 @@ class ColorTransformCore:
             self.direction_mode = "scene_to_scene"
             self.peak_nits = float(src_max_nits or preset.default_src_max_nits or 1000.0)
 
+        self.rolloff_mode = (
+            ("none" if self.direction_mode == "sdr_to_sdr" else "aces_roll_white")
+            if rolloff_mode is None
+            else rolloff_mode
+        )
+
+        self.m_src_to_dst = cs.rgb_to_rgb_matrix(
+            inp.gamut, preset.target_gamut, cat_method=cat_method
+        )
+        self.m_dst_to_src = np.linalg.inv(self.m_src_to_dst)
+
+        # C-1: sdr_to_sdr 子集色域（3x3 矩阵无负元素）且用户未显式强制时自动设 gamut_compress = "none"
+        self.gamut_compress = (
+            resolve_default_gamut_compress(preset, self.direction_mode, self.m_src_to_dst)
+            if gamut_compress is None
+            else gamut_compress
+        )
+
+        self.hlg_peak_nits = max(self.peak_nits, self.hdr_diffuse_nits, 100.0)
+        self.inp_peak_nits = max(float(inp.peak_nits or 1000.0), self.hdr_diffuse_nits, 100.0)
         self.hlg_peak_scale = max(self.peak_nits / 100.0, 1.0)
+
         self.drt_params = cm.solve_rational_drt_params(
             src_max_nits=max(self.peak_nits, 200.0),
             dst_max_nits=100.0,
             mid_in=0.18,
             mid_out=0.18,
             contrast=1.0,
-            sat_preserve=0.0,
+            sat_preserve=self.sat_preserve,
         )
         self.aces21_ts_params = cm.solve_aces21_tonescale_params(
             peak_nits=max(self.peak_nits, 100.0),
             mid_gray_in=0.18,
             mid_gray_out=0.18,
         )
-        self.m_src_to_dst = cs.rgb_to_rgb_matrix(
-            inp.gamut, preset.target_gamut, cat_method=cat_method
-        )
-        self.m_dst_to_src = np.linalg.inv(self.m_src_to_dst)
 
-        # ACES 2.1 JMh 色域压缩参数（目标色域 360° 尖点表与 CAM16 矩阵）
         self.aces21_gc_scale = (
             1.0 if self.direction_mode == "sdr_to_sdr" else max(self.peak_nits / 100.0, 1.0)
         )
         self.cam_fwd, self.cam_inv = cm.get_rgb_to_cam16_matrices(preset.target_gamut)
         self.cusp_lut = cm.build_aces21_cusp_table(preset.target_gamut)
+
+    def _transform_gamut_fwd(self, rgb: np.ndarray) -> np.ndarray:
+        return cs.transform_rgb_gamut(
+            rgb,
+            self.inp.gamut,
+            self.preset.target_gamut,
+            cat_method=self.cat_method,
+            precomputed_matrix=self.m_src_to_dst,
+        )
+
+    def _transform_gamut_inv(self, rgb: np.ndarray) -> np.ndarray:
+        return cs.transform_rgb_gamut(
+            rgb,
+            self.preset.target_gamut,
+            self.inp.gamut,
+            cat_method=self.cat_method,
+            precomputed_matrix=self.m_dst_to_src,
+        )
 
     def _apply_rolloff_fwd(self, lin: np.ndarray) -> np.ndarray:
         if self.rolloff_mode == "aces_roll_white":
@@ -259,16 +338,6 @@ class ColorTransformCore:
             return fin.soft_clip_knee_rolloff_inv_scalar(lin, knee=0.88, ceiling=0.995)
         return lin
 
-    def _apply_tm_fwd(self, lin: np.ndarray) -> np.ndarray:
-        if self.tone_map == "aces21":
-            return cm.aces21_tonescale_fwd(lin, self.aces21_ts_params)
-        return cm.apply_rational_drt_scalar(lin, self.drt_params)
-
-    def _apply_tm_inv(self, lin: np.ndarray) -> np.ndarray:
-        if self.tone_map == "aces21":
-            return cm.aces21_tonescale_inv(lin, self.aces21_ts_params)
-        return cm.invert_rational_drt_scalar(lin, self.drt_params)
-
     def _apply_gc(self, rgb: np.ndarray, invert: bool) -> np.ndarray:
         if self.gamut_compress == "aces21":
             return cm.aces21_jmh_gamut_compress(
@@ -286,33 +355,48 @@ class ColorTransformCore:
         raise ValueError(f"不支持的 gamut_compress: {self.gamut_compress}")
 
     def _decode_input(self, rgb_in: np.ndarray) -> np.ndarray:
+        """C-4 & C-5: 保留相机 Log 与 YCbCr Video Range 超白/超黑裕量，支持 BT.2100 HLG 系统 OOTF。"""
         kind = self.inp.encoding_kind
         if kind == "linear":
-            return np.asarray(rgb_in, dtype=np.float64)
+            arr = np.asarray(rgb_in)
+            return arr.astype(np.float32 if arr.dtype == np.float32 else np.float64, copy=False)
         if kind == "hdr_pq":
-            return tf.pq_decode(rgb_in, ref_white_nits=self.hdr_diffuse_nits)
+            ref_w = 203.0 if self.inp.transfer.upper() == "PQ_ST2084_203" else self.hdr_diffuse_nits
+            return tf.pq_decode(rgb_in, ref_white_nits=ref_w)
         if kind == "hdr_hlg":
-            return tf.hlg_oetf_inv(np.clip(rgb_in, 0.0, 1.0)) * (self.inp.peak_nits / 100.0)
-        return tf.decode(self.inp.transfer, np.clip(rgb_in, 0.0, 1.0))
+            return tf.hlg_display_decode(
+                rgb_in, peak_nits=self.inp_peak_nits, ref_white_nits=self.hdr_diffuse_nits
+            )
+        # display_sdr 与 log 均不做 [0, 1] 预截断（C-4）
+        return tf.decode(self.inp.transfer, rgb_in)
 
     def _encode_input(self, lin_src: np.ndarray) -> np.ndarray:
+        """C-4 & C-5: 相机 Log 往返保留完整动态范围与负线性趾部，不误截断至 [0, 1]。"""
         kind = self.inp.encoding_kind
         if kind == "linear":
             return lin_src
         if kind == "hdr_pq":
-            return tf.pq_encode(lin_src, ref_white_nits=self.hdr_diffuse_nits)
+            ref_w = 203.0 if self.inp.transfer.upper() == "PQ_ST2084_203" else self.hdr_diffuse_nits
+            return tf.pq_encode(np.maximum(lin_src, 0.0), ref_white_nits=ref_w)
         if kind == "hdr_hlg":
-            return tf.hlg_oetf(np.clip(lin_src / (self.inp.peak_nits / 100.0), 0.0, 1.0))
-        return tf.encode(self.inp.transfer, np.clip(lin_src, 0.0, 1.0))
+            return tf.hlg_display_encode(
+                lin_src, peak_nits=self.inp_peak_nits, ref_white_nits=self.hdr_diffuse_nits
+            )
+        if kind == "display_sdr":
+            return tf.encode(self.inp.transfer, np.clip(lin_src, 0.0, 1.0))
+        return tf.encode(self.inp.transfer, lin_src)
 
     def _encode_target(self, lin_dst: np.ndarray) -> np.ndarray:
         kind = self.preset.encoding_kind
         if kind == "linear":
             return lin_dst
         if kind == "hdr_pq":
-            return tf.pq_encode(np.maximum(lin_dst, 0.0), ref_white_nits=self.hdr_diffuse_nits)
+            ref_w = 203.0 if self.preset.target_transfer.upper() == "PQ_ST2084_203" else self.hdr_diffuse_nits
+            return tf.pq_encode(np.maximum(lin_dst, 0.0), ref_white_nits=ref_w)
         if kind == "hdr_hlg":
-            return tf.hlg_oetf(np.clip(lin_dst / self.hlg_peak_scale, 0.0, 1.0))
+            return tf.hlg_display_encode(
+                lin_dst, peak_nits=self.hlg_peak_nits, ref_white_nits=self.hdr_diffuse_nits
+            )
         if kind == "display_sdr":
             return tf.encode(self.preset.target_transfer, np.clip(lin_dst, 0.0, 1.0))
         return tf.encode(self.preset.target_transfer, lin_dst)
@@ -320,36 +404,62 @@ class ColorTransformCore:
     def _decode_target(self, rgb_di: np.ndarray) -> np.ndarray:
         kind = self.preset.encoding_kind
         if kind == "linear":
-            return np.asarray(rgb_di, dtype=np.float64)
+            arr = np.asarray(rgb_di)
+            return arr.astype(np.float32 if arr.dtype == np.float32 else np.float64, copy=False)
         if kind == "hdr_pq":
-            return tf.pq_decode(rgb_di, ref_white_nits=self.hdr_diffuse_nits)
+            ref_w = 203.0 if self.preset.target_transfer.upper() == "PQ_ST2084_203" else self.hdr_diffuse_nits
+            return tf.pq_decode(rgb_di, ref_white_nits=ref_w)
         if kind == "hdr_hlg":
-            return tf.hlg_oetf_inv(np.clip(rgb_di, 0.0, 1.0)) * self.hlg_peak_scale
+            return tf.hlg_display_decode(
+                rgb_di, peak_nits=self.hlg_peak_nits, ref_white_nits=self.hdr_diffuse_nits
+            )
         return tf.decode(self.preset.target_transfer, rgb_di)
 
     def forward_to_target_linear(self, rgb_in: np.ndarray) -> np.ndarray:
-        """输入信号 -> 目标色域线性光（供 HDR MaxCLL/MaxFALL 亮度统计及最终编码）。"""
+        """输入信号 -> 目标色域线性光（集成 C-2 单遍 JMh ACES 2.1 与 C-3 保色相有理 DRT）。"""
         lin_src = self._decode_input(rgb_in)
 
         if self.direction_mode == "sdr_to_scene":
             lin_src = self._apply_rolloff_fwd(lin_src)
-            lin_scene_src = self._apply_tm_inv(lin_src)
-            lin_dst = cs.apply_matrix3x3(lin_scene_src, self.m_src_to_dst)
+            if self.tone_map == "aces21":
+                pre_dst = self._transform_gamut_fwd(lin_src)
+                lin_dst = cm.aces21_jmh_tonescale_and_compress(
+                    pre_dst,
+                    self.preset.target_gamut,
+                    self.aces21_ts_params,
+                    apply_gamut_compress=False,
+                    inverse_to_scene=True,
+                )
+                return self._apply_gc(lin_dst, invert=False)
+            lin_scene_src = cm.invert_rational_drt_rgb(lin_src, self.drt_params)
+            lin_dst = self._transform_gamut_fwd(lin_scene_src)
             return self._apply_gc(lin_dst, invert=False)
 
         if self.direction_mode == "sdr_to_sdr":
             lin_src = self._apply_rolloff_fwd(lin_src)
-            lin_dst = cs.apply_matrix3x3(lin_src, self.m_src_to_dst)
-            return self._apply_gc(lin_dst, invert=False)
+            lin_dst = self._transform_gamut_fwd(lin_src)
+            lin_dst = self._apply_gc(lin_dst, invert=False)
+            return np.clip(lin_dst, 0.0, 1.0)
 
         if self.direction_mode == "scene_to_sdr":
-            lin_dst = cs.apply_matrix3x3(lin_src, self.m_src_to_dst)
-            lin_dst = self._apply_gc(lin_dst, invert=False)
-            lin_disp = self._apply_tm_fwd(lin_dst)
-            return self._apply_rolloff_fwd(lin_disp)
+            lin_dst = self._transform_gamut_fwd(lin_src)
+            if self.tone_map == "aces21":
+                if self.gamut_compress in ("aces13", "rational"):
+                    lin_dst = self._apply_gc(lin_dst, invert=False)
+                lin_disp = cm.aces21_jmh_tonescale_and_compress(
+                    lin_dst,
+                    self.preset.target_gamut,
+                    self.aces21_ts_params,
+                    apply_gamut_compress=(self.gamut_compress == "aces21"),
+                    inverse_to_scene=False,
+                )
+            else:
+                lin_dst = self._apply_gc(lin_dst, invert=False)
+                lin_disp = cm.apply_rational_drt_rgb(lin_dst, self.drt_params)
+            return np.clip(self._apply_rolloff_fwd(lin_disp), 0.0, 1.0)
 
         # scene_to_scene
-        lin_dst = cs.apply_matrix3x3(lin_src, self.m_src_to_dst)
+        lin_dst = self._transform_gamut_fwd(lin_src)
         return self._apply_gc(lin_dst, invert=False)
 
     def forward_display_to_di(self, rgb_in: np.ndarray) -> np.ndarray:
@@ -358,32 +468,53 @@ class ColorTransformCore:
         return self._encode_target(lin_dst)
 
     def inverse_di_to_display(self, rgb_di: np.ndarray) -> np.ndarray:
-        """目标编码信号 -> 源信号精确逆变换（供监看还原 .cube LUT 与往返精度检验）。"""
+        """目标编码信号 -> 源信号精确闭式逆变换（供监看还原 .cube LUT 与往返精度检验）。"""
         lin_dst = self._decode_target(rgb_di)
 
         if self.direction_mode == "sdr_to_scene":
             lin_dst = self._apply_gc(lin_dst, invert=True)
-            lin_scene_src = cs.apply_matrix3x3(lin_dst, self.m_dst_to_src)
-            lin_disp = self._apply_tm_fwd(lin_scene_src)
+            if self.tone_map == "aces21":
+                pre_dst = cm.aces21_jmh_tonescale_and_compress_inverse(
+                    lin_dst,
+                    self.preset.target_gamut,
+                    self.aces21_ts_params,
+                    apply_gamut_compress=False,
+                    from_scene_master=True,
+                )
+                lin_disp = self._transform_gamut_inv(pre_dst)
+            else:
+                lin_scene_src = self._transform_gamut_inv(lin_dst)
+                lin_disp = cm.apply_rational_drt_rgb(lin_scene_src, self.drt_params)
             lin_disp = self._apply_rolloff_rev(lin_disp)
             return self._encode_input(lin_disp)
 
         if self.direction_mode == "sdr_to_sdr":
             lin_dst = self._apply_gc(lin_dst, invert=True)
-            lin_src = cs.apply_matrix3x3(lin_dst, self.m_dst_to_src)
+            lin_src = self._transform_gamut_inv(lin_dst)
             lin_src = self._apply_rolloff_rev(lin_src)
             return self._encode_input(lin_src)
 
         if self.direction_mode == "scene_to_sdr":
             lin_disp = self._apply_rolloff_rev(lin_dst)
-            lin_scene_dst = self._apply_tm_inv(lin_disp)
-            lin_scene_dst = self._apply_gc(lin_scene_dst, invert=True)
-            lin_src = cs.apply_matrix3x3(lin_scene_dst, self.m_dst_to_src)
+            if self.tone_map == "aces21":
+                lin_scene_dst = cm.aces21_jmh_tonescale_and_compress_inverse(
+                    lin_disp,
+                    self.preset.target_gamut,
+                    self.aces21_ts_params,
+                    apply_gamut_compress=(self.gamut_compress == "aces21"),
+                    from_scene_master=False,
+                )
+                if self.gamut_compress in ("aces13", "rational"):
+                    lin_scene_dst = self._apply_gc(lin_scene_dst, invert=True)
+            else:
+                lin_scene_dst = cm.invert_rational_drt_rgb(lin_disp, self.drt_params)
+                lin_scene_dst = self._apply_gc(lin_scene_dst, invert=True)
+            lin_src = self._transform_gamut_inv(lin_scene_dst)
             return self._encode_input(lin_src)
 
         # scene_to_scene
         lin_dst = self._apply_gc(lin_dst, invert=True)
-        lin_src = cs.apply_matrix3x3(lin_dst, self.m_dst_to_src)
+        lin_src = self._transform_gamut_inv(lin_dst)
         return self._encode_input(lin_src)
 
 
@@ -407,6 +538,61 @@ def _resolve_input_yuv_params(
     return is_full_range, ycbcr_mat
 
 
+def _read_exact_into(stream, mv: memoryview) -> int:
+    """P-3: 循环填满目标 memoryview，返回实际读取字节数（零临时 bytes 分配）。"""
+    total = 0
+    n = len(mv)
+    while total < n:
+        got = stream.readinto(mv[total:])
+        if not got:
+            break
+        total += got
+    return total
+
+
+def _spawn_ffmpeg_reader(cmd: List[str]) -> Tuple[subprocess.Popen, threading.Thread, List[bytes]]:
+    """M-5: 启动 FFmpeg 读取子进程并挂载后台守护线程实时排空 stderr。"""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    chunks: List[bytes] = []
+
+    def _drain() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                b = proc.stderr.read(4096)
+                if not b:
+                    break
+                chunks.append(b)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_drain, daemon=True)
+    t.start()
+    return proc, t, chunks
+
+
+def _close_ffmpeg_reader(
+    proc: subprocess.Popen,
+    err_thread: threading.Thread,
+    err_chunks: List[bytes],
+    *,
+    truncated: bool,
+) -> None:
+    """M-5: 安全回收 FFmpeg 读取子进程；若非主动截断 (--max-frames) 则严格校验 returncode == 0。"""
+    if proc.stdout:
+        proc.stdout.close()
+    if truncated and proc.poll() is None:
+        proc.terminate()
+    ret = proc.wait()
+    err_thread.join(timeout=3.0)
+    if proc.stderr:
+        proc.stderr.close()
+    if not truncated and ret != 0:
+        err_txt = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"FFmpeg 输入解码异常中断 (exit {ret}): {err_txt}")
+
+
 def _iter_raw_frames_for_metal(
     info: MediaProbeInfo,
     inp: InputProfile,
@@ -414,22 +600,28 @@ def _iter_raw_frames_for_metal(
     chroma_mode: str,
     full_range_override: Optional[bool],
     max_frames: Optional[int],
+    gpu: Optional[mb.MetalGPUContext] = None,
+    slot_mod: int = 2,
 ) -> Iterator[Tuple[str, object, int, bool, str]]:
     """
-    面向 Apple Metal GPU 的零浮点解码流:
-    直接吐出原生 4:2:0 整数平面 (uint8/uint16) 或 rgb48le (uint16)，
-    由 GPU 在统一内存中一次性完成解包、WGIF、去色带、光流与色彩变换。
+    面向 Apple Metal GPU 的零拷贝流式读取器 (M-3, M-5, P-3):
+    当提供 gpu 上下文时，直接通过 proc.stdout.readinto 写入 MTLResourceStorageModeShared 统一内存槽位，
+    彻底省去 Python bytes -> np.frombuffer -> C++ memcpy 三重内存搬运。
     """
     is_full_range, ycbcr_mat = _resolve_input_yuv_params(info, inp, full_range_override)
     if info.is_image:
-        with Image.open(info.path) as im:
-            u8 = np.asarray(im.convert("RGB"), dtype=np.uint16)
-            u16 = (u8 * 257).astype("<u2")
-        yield ("rgb16", u16, 16, True, ycbcr_mat)
+        f32 = decode_still_image_float(info, dtype=np.float32)
+        u16 = np.rint(np.clip(f32, 0.0, 1.0) * 65535.0).astype("<u2")
+        if gpu is not None:
+            sh = gpu.get_shared_rgb16_array(0)
+            np.copyto(sh, u16)
+            yield ("rgb16", None, 16, True, ycbcr_mat)
+        else:
+            yield ("rgb16", u16, 16, True, ycbcr_mat)
         return
 
     use_raw_420 = (info.subsampling == "420") and (
-        chroma_mode in ("auto", "wgif", "guided", "cosited")
+        chroma_mode in ("auto", "wgif", "guided", "guided_rgb", "cosited")
     )
     H, W = info.height, info.width
     if use_raw_420:
@@ -440,8 +632,10 @@ def _iter_raw_frames_for_metal(
         ch, cw = (H + 1) // 2, (W + 1) // 2
         y_count = H * W
         c_count = ch * cw
-        bytes_per_sample = 2 if is_10bit else 1
-        frame_bytes = (y_count + 2 * c_count) * bytes_per_sample
+        bps = 2 if is_10bit else 1
+        y_bytes = y_count * bps
+        c_bytes = c_count * bps
+        frame_bytes = y_bytes + 2 * c_bytes
 
         cmd = [
             "ffmpeg",
@@ -456,30 +650,41 @@ def _iter_raw_frames_for_metal(
             out_pix,
             "pipe:1",
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc, err_t, err_chunks = _spawn_ffmpeg_reader(cmd)
         assert proc.stdout is not None
         count = 0
+        truncated = False
         try:
             while True:
                 if max_frames is not None and count >= max_frames:
+                    truncated = True
                     break
-                raw = proc.stdout.read(frame_bytes)
-                if len(raw) < frame_bytes:
-                    break
-                buf = np.frombuffer(raw, dtype=dtype)
-                y_raw = buf[:y_count].reshape((H, W))
-                cb_raw = buf[y_count : y_count + c_count].reshape((ch, cw))
-                cr_raw = buf[y_count + c_count :].reshape((ch, cw))
-                yield ("420", (y_raw, cb_raw, cr_raw), src_bits, is_full_range, ycbcr_mat)
+                if gpu is not None:
+                    slot = count % slot_mod
+                    y_sh, cb_sh, cr_sh = gpu.get_shared_420_arrays(slot, src_bits)
+                    got_y = _read_exact_into(proc.stdout, memoryview(y_sh).cast("B"))
+                    if got_y == 0:
+                        break
+                    got_cb = _read_exact_into(proc.stdout, memoryview(cb_sh).cast("B"))
+                    got_cr = _read_exact_into(proc.stdout, memoryview(cr_sh).cast("B"))
+                    if got_y < y_bytes or got_cb < c_bytes or got_cr < c_bytes:
+                        break
+                    yield ("420", (y_sh, cb_sh, cr_sh), src_bits, is_full_range, ycbcr_mat)
+                else:
+                    raw = proc.stdout.read(frame_bytes)
+                    if len(raw) < frame_bytes:
+                        break
+                    buf = np.frombuffer(raw, dtype=dtype)
+                    y_raw = buf[:y_count].reshape((H, W))
+                    cb_raw = buf[y_count : y_count + c_count].reshape((ch, cw))
+                    cr_raw = buf[y_count + c_count :].reshape((ch, cw))
+                    yield ("420", (y_raw, cb_raw, cr_raw), src_bits, is_full_range, ycbcr_mat)
                 count += 1
+        except BaseException:
+            truncated = True
+            raise
         finally:
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait()
+            _close_ffmpeg_reader(proc, err_t, err_chunks, truncated=truncated)
         return
 
     frame_bytes = H * W * 3 * 2
@@ -496,27 +701,34 @@ def _iter_raw_frames_for_metal(
         "rgb48le",
         "pipe:1",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc, err_t, err_chunks = _spawn_ffmpeg_reader(cmd)
     assert proc.stdout is not None
     count = 0
+    truncated = False
     try:
         while True:
             if max_frames is not None and count >= max_frames:
+                truncated = True
                 break
-            raw = proc.stdout.read(frame_bytes)
-            if len(raw) < frame_bytes:
-                break
-            u16 = np.frombuffer(raw, dtype="<u2").reshape((H, W, 3))
-            yield ("rgb16", u16, 16, True, ycbcr_mat)
+            if gpu is not None:
+                slot = count % slot_mod
+                rgb_sh = gpu.get_shared_rgb16_array(slot)
+                got = _read_exact_into(proc.stdout, memoryview(rgb_sh).cast("B"))
+                if got < frame_bytes:
+                    break
+                yield ("rgb16", rgb_sh, 16, True, ycbcr_mat)
+            else:
+                raw = proc.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                u16 = np.frombuffer(raw, dtype="<u2").reshape((H, W, 3))
+                yield ("rgb16", u16, 16, True, ycbcr_mat)
             count += 1
+    except BaseException:
+        truncated = True
+        raise
     finally:
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
-        if proc.poll() is None:
-            proc.terminate()
-        proc.wait()
+        _close_ffmpeg_reader(proc, err_t, err_chunks, truncated=truncated)
 
 
 def _iter_input_frames_rgb(
@@ -529,14 +741,13 @@ def _iter_input_frames_rgb(
     full_range_override: Optional[bool],
     max_frames: Optional[int],
 ) -> Iterator[np.ndarray]:
+    """M-3, M-5 & P-5: 全流式 float32 输入解码器（静帧真 16-bit/float 解码 + 视频异步 stderr 排空）。"""
     if info.is_image:
-        with Image.open(info.path) as im:
-            arr = np.asarray(im.convert("RGB"), dtype=np.float64) / 255.0
-        yield arr
+        yield decode_still_image_float(info, dtype=np.float32)
         return
 
     use_raw_420 = (info.subsampling == "420") and (
-        chroma_mode in ("auto", "wgif", "guided", "cosited")
+        chroma_mode in ("auto", "wgif", "guided", "guided_rgb", "cosited")
     )
     is_full_range, ycbcr_mat = _resolve_input_yuv_params(info, inp, full_range_override)
 
@@ -551,6 +762,8 @@ def _iter_input_frames_rgb(
         c_count = ch * cw
         bytes_per_sample = 2 if is_10bit else 1
         frame_bytes = (y_count + 2 * c_count) * bytes_per_sample
+        frame_buf = bytearray(frame_bytes)
+        frame_mv = memoryview(frame_buf)
 
         cmd = [
             "ffmpeg",
@@ -565,22 +778,29 @@ def _iter_input_frames_rgb(
             out_pix,
             "pipe:1",
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc, err_t, err_chunks = _spawn_ffmpeg_reader(cmd)
         assert proc.stdout is not None
         count = 0
+        truncated = False
         try:
             while True:
                 if max_frames is not None and count >= max_frames:
+                    truncated = True
                     break
-                raw = proc.stdout.read(frame_bytes)
-                if len(raw) < frame_bytes:
+                got = _read_exact_into(proc.stdout, frame_mv)
+                if got < frame_bytes:
                     break
-                buf = np.frombuffer(raw, dtype=dtype)
+                buf = np.frombuffer(frame_mv, dtype=dtype)
                 y_raw = buf[:y_count].reshape((H, W))
                 cb_raw = buf[y_count : y_count + c_count].reshape((ch, cw))
                 cr_raw = buf[y_count + c_count :].reshape((ch, cw))
                 Y, Cb_h, Cr_h = fin.normalize_yuv_planes(
-                    y_raw, cb_raw, cr_raw, bit_depth=src_bits, full_range=is_full_range
+                    y_raw,
+                    cb_raw,
+                    cr_raw,
+                    bit_depth=src_bits,
+                    full_range=is_full_range,
+                    dtype=np.float32,
                 )
                 if chroma_mode == "cosited":
                     Y_f, Cb_f, Cr_f = fin.unpack_yuv420_to_444_cosited(Y, Cb_h, Cr_h)
@@ -593,21 +813,22 @@ def _iter_input_frames_rgb(
                         radius=wgif_radius,
                         eps=wgif_eps,
                         use_wgif=use_wgif,
+                        chroma_mode=chroma_mode,
+                        ycbcr_matrix=ycbcr_mat,
                     )
                 yield fin.ycbcr_to_rgb(Y_f, Cb_f, Cr_f, matrix=ycbcr_mat)
                 count += 1
+        except BaseException:
+            truncated = True
+            raise
         finally:
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait()
+            _close_ffmpeg_reader(proc, err_t, err_chunks, truncated=truncated)
         return
 
     H, W = info.height, info.width
     frame_bytes = H * W * 3 * 2
+    frame_buf = bytearray(frame_bytes)
+    frame_mv = memoryview(frame_buf)
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -621,30 +842,30 @@ def _iter_input_frames_rgb(
         "rgb48le",
         "pipe:1",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc, err_t, err_chunks = _spawn_ffmpeg_reader(cmd)
     assert proc.stdout is not None
     count = 0
+    truncated = False
+    inv_u16 = np.float32(1.0 / 65535.0)
     try:
         while True:
             if max_frames is not None and count >= max_frames:
+                truncated = True
                 break
-            raw = proc.stdout.read(frame_bytes)
-            if len(raw) < frame_bytes:
+            got = _read_exact_into(proc.stdout, frame_mv)
+            if got < frame_bytes:
                 break
             arr = (
-                np.frombuffer(raw, dtype="<u2").reshape((H, W, 3)).astype(np.float64)
-                / 65535.0
+                np.frombuffer(frame_mv, dtype="<u2").reshape((H, W, 3)).astype(np.float32)
+                * inv_u16
             )
             yield arr
             count += 1
+    except BaseException:
+        truncated = True
+        raise
     finally:
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
-        if proc.poll() is None:
-            proc.terminate()
-        proc.wait()
+        _close_ffmpeg_reader(proc, err_t, err_chunks, truncated=truncated)
 
 
 def _apply_spatial_prep(
@@ -665,6 +886,8 @@ def _apply_spatial_prep(
             )
     if config.bm3d_sigma > 0.0:
         out = vc.bm3d_denoise(out, sigma=config.bm3d_sigma)
+    if config.highlight_reconstruct:
+        out = fin.reconstruct_clipped_highlights(out)
     return out
 
 
@@ -672,9 +895,8 @@ def _iter_temporally_enhanced_frames(
     frame_iter: Iterator[np.ndarray], config: PipelineConfig, ycbcr_matrix: str
 ) -> Iterator[Tuple[int, np.ndarray, np.ndarray]]:
     """
-    常量内存 O(R) 流式滑动窗口时域增强:
-    仅在内存中保留 [idx-R, idx+R] 共 2R+1 帧及其相邻光流（float32），
-    彻底避免长视频开启 --deflicker 时的内存膨胀，并实现逐帧即时流式输出。
+    常量内存 O(R) 流式滑动窗口时域增强 (V-1 & V-2):
+    在 Y < 0.12 暗部自动收窄时域门限保住下颌线/衣褶轮廓，结合 3x3 Patch SAD 与双向光流遮挡掩码。
     """
     if not config.deflicker:
         for idx, raw_rgb in enumerate(frame_iter):
@@ -682,10 +904,8 @@ def _iter_temporally_enhanced_frames(
         return
 
     R = max(1, int(config.deflicker_radius))
-    # 滑窗缓存: frames_raw/yuv 存 (frame_idx, array)
     win_raw: deque[Tuple[int, np.ndarray]] = deque()
     win_yuv: deque[Tuple[int, np.ndarray]] = deque()
-    # 相邻光流表: key=(t, t+1) 存 fwd flow (float32), key=(t+1, t) 存 bwd flow (float32)
     flow_cache: dict[Tuple[int, int], np.ndarray] = {}
 
     def _ensure_pair_flows(i_prev: int, yuv_prev: np.ndarray, i_next: int, yuv_next: np.ndarray) -> None:
@@ -719,6 +939,7 @@ def _iter_temporally_enhanced_frames(
             chroma_thr=0.05,
             temporal_decay=0.85,
             accel_penalty=5.0,
+            shadow_protect=True,
         )
         fused_rgb = fin.ycbcr_to_rgb(
             fused_yuv[..., 0], fused_yuv[..., 1], fused_yuv[..., 2], matrix=ycbcr_matrix
@@ -736,10 +957,9 @@ def _iter_temporally_enhanced_frames(
         yuv = fin.rgb_to_ycbcr(sp, matrix=ycbcr_matrix).astype(np.float32)
         if win_yuv:
             _ensure_pair_flows(win_yuv[-1][0], win_yuv[-1][1], idx, yuv)
-        win_raw.append((idx, raw_rgb.astype(np.float32)))
+        win_raw.append((idx, raw_rgb.astype(np.float32, copy=False)))
         win_yuv.append((idx, yuv))
 
-        # 当已读入到 next_emit_idx + R 时，立即输出 next_emit_idx 并滑动释放旧帧
         while win_raw and idx >= next_emit_idx + R:
             center_pos = next_emit_idx - win_raw[0][0]
             yield _emit_center(center_pos)
@@ -750,7 +970,6 @@ def _iter_temporally_enhanced_frames(
             if win_raw:
                 _prune_flows(win_raw[0][0])
 
-    # 刷出末尾不足 R 帧的剩余帧
     while win_raw and next_emit_idx <= win_raw[-1][0]:
         center_pos = next_emit_idx - win_raw[0][0]
         yield _emit_center(center_pos)
@@ -779,6 +998,7 @@ def convert_ai_to_di(
     output_path: str | Path,
     config: PipelineConfig | None = None,
     progress_cb: Optional[Callable[[int, int], None]] = None,
+    metal_pool: Optional[mb.MetalContextPool] = None,
 ) -> dict:
     """执行完整的全色彩编码转换任务（支持 Rec.709 / BT.2020 / Adobe RGB / P3 / HDR10 PQ / HLG / Camera Log / ACES）。"""
     cfg = config or PipelineConfig()
@@ -817,7 +1037,6 @@ def convert_ai_to_di(
         sidecar_base = out_path.with_suffix("")
         seq_ext = ""
 
-    # SDR->SDR 若用户未强制 rolloff，默认保持 1:1 无额外滚落以保证 Rec.709/AdobeRGB/BT.2020 忠实度
     effective_rolloff = (
         "none"
         if (inp.encoding_kind == "display_sdr" and preset.encoding_kind == "display_sdr" and cfg.rolloff_mode == "aces_roll_white")
@@ -830,6 +1049,7 @@ def convert_ai_to_di(
         hdr_diffuse_nits=cfg.hdr_diffuse_nits,
         rolloff_mode=effective_rolloff,
         tone_map=cfg.tone_map,
+        sat_preserve=cfg.sat_preserve,
         gamut_compress=cfg.gamut_compress,
         cat_method=cfg.cat_method,
     )
@@ -841,10 +1061,12 @@ def convert_ai_to_di(
         and (codec not in ("exr16f", "tiff16", "png16"))
     )
     blue_tile = fin.get_cached_blue_noise_tile(128, 2025) if apply_dither else None
-    tc_base = _parse_timecode(cfg.timecode)
+    tc_base, tc_is_df = _parse_timecode(cfg.timecode)
+    is_drop_frame = tc_is_df and (int(round(info.fps)) in (30, 60))
+    tc_sep = ";" if is_drop_frame else ":"
+    ff_timecode = f"{tc_base[0]:02d}:{tc_base[1]:02d}:{tc_base[2]:02d}{tc_sep}{tc_base[3]:02d}"
     primaries8 = cs.primaries_tuple8(preset.target_gamut)
 
-    # 物理监看显示器原色（用于 ST 2086 mdcv 与 x265 HDR10 SEI）
     mastering_display_key = (
         "REC2020"
         if preset.target_gamut == "REC2020"
@@ -853,11 +1075,6 @@ def convert_ai_to_di(
     mdef = cs.COLOR_SPACES[mastering_display_key]
     hdr_master_x265 = (
         _format_x265_master_display(mdef, transform.peak_nits)
-        if (codec == "hevc10" and preset.encoding_kind == "hdr_pq")
-        else None
-    )
-    hdr_cll_x265 = (
-        f"{int(round(transform.peak_nits))},{int(round(min(transform.peak_nits * 0.4, 400.0)))}"
         if (codec == "hevc10" and preset.encoding_kind == "hdr_pq")
         else None
     )
@@ -875,8 +1092,13 @@ def convert_ai_to_di(
     measured_max_fall_nits = 0.0
     written_files: List[str] = []
     last_exr_meta: Optional[dict] = None
+    auto_cdl_sample_lin: Optional[np.ndarray] = None
 
-    # 计算后端决策: auto / metal / cpu
+    src_cs_def = cs.COLOR_SPACES[inp.gamut]
+    dst_cs_def = cs.COLOR_SPACES[preset.target_gamut]
+    cross_wp = (src_cs_def.wx, src_cs_def.wy) != (dst_cs_def.wx, dst_cs_def.wy)
+    is_exr_still = info.is_image and Path(info.path).suffix.lower() == ".exr"
+
     backend_req = (cfg.backend or "auto").lower()
     if backend_req not in ("auto", "metal", "cpu"):
         raise ValueError(f"不支持的 backend: {cfg.backend}（可选 auto | metal | cpu）")
@@ -887,7 +1109,13 @@ def convert_ai_to_di(
         deband_mode=cfg.deband_mode if cfg.deband else "none",
         deflicker=cfg.deflicker,
         deflicker_radius=cfg.deflicker_radius,
+        chroma_mode=cfg.chroma_mode if cfg.chroma_mode != "direct" else "cosited",
+        cat_method=cfg.cat_method,
+        cross_whitepoint=cross_wp,
     )
+    if is_exr_still and backend_req == "auto":
+        metal_ok = False
+        metal_reason = "EXR 高动态静帧优先走 CPU 原生浮点解码保留 >1.0 超白"
     if backend_req == "metal" and not metal_ok:
         raise RuntimeError(f"已指定 --backend metal，但当前环境或配置不可用: {metal_reason}")
     use_metal = (backend_req == "metal") or (backend_req == "auto" and metal_ok)
@@ -899,8 +1127,26 @@ def convert_ai_to_di(
 
     t_start = time.perf_counter()
 
+    # M-1 & M-2: 软件编码器一律走 TV Range YCbCr 单次蓝噪声量化直通；
+    # 对 HDR10 hevc10 使用临时平面文件先汇总精确全片实测 MaxCLL/MaxFALL 再启动 x265 SEI 编码
+    use_direct_yuv = (not is_seq) and (not cfg.hw_encode)
+    chroma_siting = (
+        "topleft"
+        if (codec == "hevc10" and preset.target_gamut == "REC2020")
+        else "mpeg2"
+    )
+    out_ycbcr_mat = "BT2020" if preset.nclc_hint[2] == 9 else "BT709"
+    defer_hdr_hevc = (
+        not is_seq
+        and use_direct_yuv
+        and codec == "hevc10"
+        and preset.encoding_kind in ("hdr_pq", "hdr_hlg")
+    )
+    tmp_hdr_yuv_path: Optional[Path] = None
+    tmp_hdr_yuv_fp = None
+
     ffmpeg_writer: Optional[FFmpegMasterWriter] = None
-    if not is_seq:
+    if not is_seq and not defer_hdr_hevc:
         ffmpeg_writer = FFmpegMasterWriter(
             output_path=out_path,
             width=info.width,
@@ -908,16 +1154,30 @@ def convert_ai_to_di(
             fps=info.fps,
             codec=codec,
             nclc=preset.nclc_hint,
-            timecode=cfg.timecode,
+            timecode=ff_timecode,
             audio_source=input_path if (cfg.keep_audio and info.has_audio) else None,
             hdr_master_display_x265=hdr_master_x265,
-            hdr_max_cll_x265=hdr_cll_x265,
+            hdr_max_cll_x265=None,
             hw_encode=cfg.hw_encode,
+            direct_yuv=use_direct_yuv,
+            chroma_siting=chroma_siting,
         )
+    elif defer_hdr_hevc:
+        tmp_hdr_yuv_path = out_path.with_name(f".{out_path.name}.{int(time.time()*1000)}.yuv.tmp")
+        tmp_hdr_yuv_fp = open(tmp_hdr_yuv_path, "wb")
+
+    def _emit_video_planes(y_p: np.ndarray, cb_p: np.ndarray, cr_p: np.ndarray) -> None:
+        if tmp_hdr_yuv_fp is not None:
+            tmp_hdr_yuv_fp.write(memoryview(np.ascontiguousarray(y_p, dtype="<u2")))
+            tmp_hdr_yuv_fp.write(memoryview(np.ascontiguousarray(cb_p, dtype="<u2")))
+            tmp_hdr_yuv_fp.write(memoryview(np.ascontiguousarray(cr_p, dtype="<u2")))
+        else:
+            assert ffmpeg_writer is not None
+            ffmpeg_writer.write_yuv_planes(y_p, cb_p, cr_p)
 
     def _write_seq_frame(idx: int, di_arr: np.ndarray) -> None:
         nonlocal last_exr_meta
-        tc_cur = _increment_timecode(tc_base, idx, info.fps)
+        tc_cur = _increment_timecode(tc_base, idx, info.fps, drop_frame=is_drop_frame)
         frame_file = (
             single_file_path
             if single_file_path is not None
@@ -931,6 +1191,7 @@ def convert_ai_to_di(
                 fps_num=info.fps_num,
                 fps_den=info.fps_den,
                 timecode_hmsf=tc_cur,
+                drop_frame=is_drop_frame,
                 is_aces_ap0=preset.is_aces_ap0,
                 compression="ZIP",
             )
@@ -943,6 +1204,7 @@ def convert_ai_to_di(
                 colorimetric_code=preset.dpx_colorimetric_code,
                 fps=info.fps,
                 timecode_hmsf=tc_cur,
+                drop_frame=is_drop_frame,
             )
         elif codec == "tiff16":
             write_rgb16_image(frame_file, di_arr, fmt="tiff")
@@ -952,201 +1214,215 @@ def convert_ai_to_di(
 
     try:
         if use_metal:
-            output_mode = 1 if is_seq else 0
+            subsampling_str = str(codec_info["subsampling"])
+            if is_seq:
+                output_mode = 1
+                metal_dither = apply_dither
+            elif use_direct_yuv and subsampling_str == "444":
+                output_mode = 2
+                metal_dither = apply_dither
+            elif use_direct_yuv:
+                output_mode = 1
+                metal_dither = False
+            else:
+                output_mode = 0
+                metal_dither = False
+
             enable_deband = cfg.deband and (cfg.deband_mode != "none")
             df_radius = max(1, int(cfg.deflicker_radius)) if cfg.deflicker else 0
-            inp_peak_scale = max(inp.peak_nits / 100.0, 1.0)
             total_expected = cfg.max_frames or info.nb_frames
+            eff_chroma_mode = cfg.chroma_mode if cfg.chroma_mode != "direct" else "cosited"
 
-            def _make_cp(frame_idx: int) -> mb.ColorTransformParamsC:
-                return gpu.build_color_params(
-                    direction_mode=transform.direction_mode,
-                    input_transfer=inp.transfer,
-                    target_transfer=preset.target_transfer,
-                    rolloff_mode=transform.rolloff_mode,
-                    gamut_compress=transform.gamut_compress,
-                    apply_dither=apply_dither,
-                    dither_bits=target_bit_depth,
-                    frame_idx=frame_idx,
-                    output_mode=output_mode,
-                    drt_c1=transform.drt_params.c1,
-                    drt_c2=transform.drt_params.c2,
-                    drt_c3=transform.drt_params.c3,
-                    drt_contrast=transform.drt_params.contrast,
-                    hdr_diffuse_nits=transform.hdr_diffuse_nits,
-                    hlg_peak_scale=transform.hlg_peak_scale,
-                    inp_peak_scale=inp_peak_scale,
-                    m_src_to_dst=transform.m_src_to_dst,
-                    tone_map_mode=transform.tone_map,
-                    aces2_g=transform.aces21_ts_params.g,
-                    aces2_t1=transform.aces21_ts_params.t_1,
-                    aces2_m2=transform.aces21_ts_params.m_2,
-                    aces2_s2=transform.aces21_ts_params.s_2,
-                    aces2_peak_nits=transform.aces21_ts_params.peak_nits,
-                    aces2_gc_scale=transform.aces21_gc_scale,
-                    m_cam_fwd=transform.cam_fwd,
-                    m_cam_inv=transform.cam_inv,
+            owns_gpu = metal_pool is None
+            gpu = (
+                metal_pool.acquire(
+                    info.width, info.height, deflicker_radius=df_radius, blue_tile=blue_tile
                 )
+                if metal_pool is not None
+                else mb.MetalGPUContext(
+                    info.width, info.height, deflicker_radius=df_radius, blue_tile=blue_tile
+                )
+            )
+            try:
+                gpu.set_cusp_lut(transform.cusp_lut)
 
-            def _handle_metal_output(
-                out_idx: int,
-                out_arr: np.ndarray,
-                sample_raw_rgb: Optional[np.ndarray],
-            ) -> None:
-                nonlocal frame_count, out_min_val, out_max_val
-                nonlocal measured_max_cll_nits, measured_max_fall_nits
-                nonlocal banding_before_sum, banding_after_sum, banding_samples
-                nonlocal roundtrip_mae_sum, roundtrip_max_err, roundtrip_samples
-
-                if output_mode == 0:
-                    vmin = int(out_arr.min()) / 65535.0
-                    vmax = int(out_arr.max()) / 65535.0
-                else:
-                    vmin = float(out_arr.min())
-                    vmax = float(out_arr.max())
-                out_min_val = min(out_min_val, vmin)
-                out_max_val = max(out_max_val, vmax)
-
-                is_sample = (out_idx == 0) or (out_idx % 60 == 0)
-                if is_sample or (
-                    preset.encoding_kind in ("hdr_pq", "hdr_hlg")
-                    and (out_idx < 4 or out_idx % 10 == 0)
-                ):
-                    di_f64 = (
-                        out_arr.astype(np.float64) / 65535.0
-                        if output_mode == 0
-                        else out_arr.astype(np.float64)
+                def _make_cp(frame_idx: int) -> mb.ColorTransformParamsC:
+                    return gpu.build_color_params(
+                        direction_mode=transform.direction_mode,
+                        input_transfer=inp.transfer,
+                        target_transfer=preset.target_transfer,
+                        rolloff_mode=transform.rolloff_mode,
+                        gamut_compress=transform.gamut_compress,
+                        apply_dither=metal_dither,
+                        dither_bits=target_bit_depth,
+                        frame_idx=frame_idx,
+                        output_mode=output_mode,
+                        out_ycbcr_matrix=out_ycbcr_mat,
+                        drt_c1=transform.drt_params.c1,
+                        drt_c2=transform.drt_params.c2,
+                        drt_c3=transform.drt_params.c3,
+                        drt_contrast=transform.drt_params.contrast,
+                        drt_sat_preserve=transform.drt_params.sat_preserve,
+                        drt_dst_max=transform.drt_params.dst_max,
+                        hdr_diffuse_nits=transform.hdr_diffuse_nits,
+                        hlg_peak_nits=transform.hlg_peak_nits,
+                        inp_peak_nits=transform.inp_peak_nits,
+                        m_src_to_dst=transform.m_src_to_dst,
+                        tone_map_mode=transform.tone_map,
+                        aces2_g=transform.aces21_ts_params.g,
+                        aces2_t1=transform.aces21_ts_params.t_1,
+                        aces2_m2=transform.aces21_ts_params.m_2,
+                        aces2_s2=transform.aces21_ts_params.s_2,
+                        aces2_peak_nits=transform.aces21_ts_params.peak_nits,
+                        aces2_gc_scale=transform.aces21_gc_scale,
+                        m_cam_fwd=transform.cam_fwd,
+                        m_cam_inv=transform.cam_inv,
                     )
+
+                def _handle_metal_output(
+                    out_idx: int,
+                    out_arr: np.ndarray,
+                    sample_raw_rgb: Optional[np.ndarray],
+                ) -> None:
+                    nonlocal frame_count, out_min_val, out_max_val, auto_cdl_sample_lin
+                    nonlocal measured_max_cll_nits, measured_max_fall_nits
+                    nonlocal banding_before_sum, banding_after_sum, banding_samples
+                    nonlocal roundtrip_mae_sum, roundtrip_max_err, roundtrip_samples
+
+                    # P-2: 直接读取 GPU 片上 Threadgroup 归约得到的全帧统计量
+                    fs = gpu.last_frame_stats
+                    out_min_val = min(out_min_val, float(fs.min_val))
+                    out_max_val = max(out_max_val, float(fs.max_val))
                     if preset.encoding_kind in ("hdr_pq", "hdr_hlg"):
-                        lin_dst = transform._decode_target(di_f64)
-                        nits_rgb = np.maximum(lin_dst, 0.0) * transform.hdr_diffuse_nits
-                        frame_max_c = np.max(nits_rgb, axis=-1)
-                        measured_max_cll_nits = max(
-                            measured_max_cll_nits, float(np.max(frame_max_c))
-                        )
-                        measured_max_fall_nits = max(
-                            measured_max_fall_nits, float(np.mean(frame_max_c))
-                        )
+                        measured_max_cll_nits = max(measured_max_cll_nits, float(fs.max_cll_nits))
+                        measured_max_fall_nits = max(measured_max_fall_nits, float(fs.max_fall_nits))
+
+                    if cfg.auto_cdl and auto_cdl_sample_lin is None and sample_raw_rgb is not None:
+                        auto_cdl_sample_lin = transform._decode_input(sample_raw_rgb)
+
+                    is_sample = (out_idx == 0) or (out_idx % 60 == 0)
                     if is_sample:
-                        restored = transform.inverse_di_to_display(di_f64)
-                        banding_after_sum += estimate_banding_index(
-                            np.clip(restored, 0.0, 1.0)
-                        )
-                        if sample_raw_rgb is not None:
-                            banding_before_sum += estimate_banding_index(
-                                np.clip(sample_raw_rgb, 0.0, 1.0)
+                        if output_mode == 2:
+                            shift = max(target_bit_depth - 8, 2)
+                            Y_n, Cb_n, Cr_n = fin.normalize_yuv_planes(
+                                out_arr[0], out_arr[1], out_arr[2],
+                                bit_depth=8 + shift, full_range=False, dtype=np.float64,
                             )
+                            di_f64 = fin.ycbcr_to_rgb(Y_n, Cb_n, Cr_n, matrix=out_ycbcr_mat)
+                        elif output_mode == 0:
+                            di_f64 = out_arr.astype(np.float64) / 65535.0
+                        else:
+                            di_f64 = out_arr.astype(np.float64)
+
+                        restored = transform.inverse_di_to_display(di_f64)
+                        banding_after_sum += estimate_banding_index(np.clip(restored, 0.0, 1.0))
+                        if sample_raw_rgb is not None:
+                            banding_before_sum += estimate_banding_index(np.clip(sample_raw_rgb, 0.0, 1.0))
                             if cfg.verify_roundtrip and not enable_deband and not cfg.deflicker:
-                                valid_mask = (sample_raw_rgb >= 0.01) & (
-                                    sample_raw_rgb <= 0.98
-                                )
+                                valid_mask = (sample_raw_rgb >= 0.01) & (sample_raw_rgb <= 0.98)
                                 if np.any(valid_mask):
-                                    diff = np.abs(
-                                        restored[valid_mask] - sample_raw_rgb[valid_mask]
-                                    )
+                                    diff = np.abs(restored[valid_mask] - sample_raw_rgb[valid_mask])
                                     roundtrip_mae_sum += float(np.mean(diff))
-                                    roundtrip_max_err = max(
-                                        roundtrip_max_err, float(np.max(diff))
-                                    )
+                                    roundtrip_max_err = max(roundtrip_max_err, float(np.max(diff)))
                                     roundtrip_samples += 1
                             elif cfg.verify_roundtrip:
-                                # 对开启 deband/deflicker 的帧验证编码器本身往返一致性
-                                re_di = transform.forward_display_to_di(
-                                    np.clip(restored, 0.0, 1.0)
-                                )
+                                re_di = transform.forward_display_to_di(np.clip(restored, 0.0, 1.0))
                                 diff = np.abs(re_di - di_f64)
                                 roundtrip_mae_sum += float(np.mean(diff))
-                                roundtrip_max_err = max(
-                                    roundtrip_max_err, float(np.max(diff))
-                                )
+                                roundtrip_max_err = max(roundtrip_max_err, float(np.max(diff)))
                                 roundtrip_samples += 1
                         else:
-                            banding_before_sum += estimate_banding_index(
-                                np.clip(restored, 0.0, 1.0)
-                            )
-                            if cfg.verify_roundtrip:
-                                re_di = transform.forward_display_to_di(
-                                    np.clip(restored, 0.0, 1.0)
-                                )
-                                diff = np.abs(re_di - di_f64)
-                                roundtrip_mae_sum += float(np.mean(diff))
-                                roundtrip_max_err = max(
-                                    roundtrip_max_err, float(np.max(diff))
-                                )
-                                roundtrip_samples += 1
+                            banding_before_sum += estimate_banding_index(np.clip(restored, 0.0, 1.0))
                         banding_samples += 1
 
-                if is_seq:
-                    _write_seq_frame(out_idx, out_arr)
-                else:
-                    assert ffmpeg_writer is not None
-                    ffmpeg_writer.write_frame_u16(out_arr)
+                    if is_seq:
+                        _write_seq_frame(out_idx, out_arr)
+                    elif output_mode == 2:
+                        assert ffmpeg_writer is not None
+                        ffmpeg_writer.write_yuv444_planar_u16(out_arr)
+                    elif use_direct_yuv:
+                        y_p, cb_p, cr_p = fin.quantize_rgb_to_tv_ycbcr_planes(
+                            out_arr,
+                            matrix=out_ycbcr_mat,
+                            bit_depth=target_bit_depth,
+                            subsampling=subsampling_str,
+                            chroma_siting=chroma_siting,
+                            apply_dither=apply_dither,
+                            tile=blue_tile,
+                            temporal_frame_idx=out_idx,
+                        )
+                        _emit_video_planes(y_p, cb_p, cr_p)
+                    else:
+                        assert ffmpeg_writer is not None
+                        ffmpeg_writer.write_frame_u16(out_arr)
 
-                frame_count += 1
-                if progress_cb:
-                    progress_cb(frame_count, total_expected)
+                    frame_count += 1
+                    if progress_cb:
+                        progress_cb(frame_count, total_expected)
 
-            def _decode_sample_raw_rgb(
-                kind: str, payload: object, src_bits: int, is_full: bool, ymat: str
-            ) -> np.ndarray:
-                if kind == "420":
-                    y_raw, cb_raw, cr_raw = payload  # type: ignore[misc]
-                    Yf, Cbh, Crh = fin.normalize_yuv_planes(
-                        y_raw, cb_raw, cr_raw, bit_depth=src_bits, full_range=is_full
-                    )
-                    Y4, Cb4, Cr4 = fin.unpack_yuv420_to_444_cosited(Yf, Cbh, Crh)
-                    return fin.ycbcr_to_rgb(Y4, Cb4, Cr4, matrix=ymat)
-                return np.asarray(payload, dtype=np.float64) / 65535.0
+                def _decode_sample_raw_rgb(
+                    kind: str, payload: object, slot: int, src_bits: int, is_full: bool, ymat: str
+                ) -> np.ndarray:
+                    if kind == "420":
+                        y_raw, cb_raw, cr_raw = (
+                            payload if payload is not None else gpu.get_shared_420_arrays(slot, src_bits)  # type: ignore[misc]
+                        )
+                        Yf, Cbh, Crh = fin.normalize_yuv_planes(
+                            y_raw, cb_raw, cr_raw, bit_depth=src_bits, full_range=is_full
+                        )
+                        Y4, Cb4, Cr4 = fin.unpack_yuv420_to_444_cosited(Yf, Cbh, Crh)
+                        return fin.ycbcr_to_rgb(Y4, Cb4, Cr4, matrix=ymat)
+                    arr16 = payload if payload is not None else gpu.get_shared_rgb16_array(slot)
+                    return np.asarray(arr16, dtype=np.float64) / 65535.0
 
-            raw_metal_iter = _iter_raw_frames_for_metal(
-                info,
-                inp,
-                chroma_mode=cfg.chroma_mode,
-                full_range_override=cfg.full_range_input,
-                max_frames=cfg.max_frames,
-            )
+                slot_mod = (2 * df_radius + 1) if cfg.deflicker else 2
+                raw_metal_iter = _iter_raw_frames_for_metal(
+                    info,
+                    inp,
+                    chroma_mode=eff_chroma_mode,
+                    full_range_override=cfg.full_range_input,
+                    max_frames=cfg.max_frames,
+                    gpu=gpu,
+                    slot_mod=slot_mod,
+                )
 
-            with mb.MetalGPUContext(
-                info.width,
-                info.height,
-                deflicker_radius=df_radius,
-                blue_tile=blue_tile,
-            ) as gpu:
-                gpu.set_cusp_lut(transform.cusp_lut)
                 if not cfg.deflicker:
-                    # 双缓冲异步流水线：提交第 i 帧到 GPU 时同时回收并写出第 i-1 帧
                     pending: Optional[Tuple[int, int, Optional[np.ndarray]]] = None
-                    for idx, (kind, payload, src_bits, is_full, ymat) in enumerate(
-                        raw_metal_iter
-                    ):
+                    for idx, (kind, payload, src_bits, is_full, ymat) in enumerate(raw_metal_iter):
                         bank = idx & 1
                         sample_rgb = (
-                            _decode_sample_raw_rgb(kind, payload, src_bits, is_full, ymat)
+                            _decode_sample_raw_rgb(kind, payload, bank, src_bits, is_full, ymat)
                             if (idx == 0 or idx % 60 == 0)
                             else None
                         )
                         cp = _make_cp(idx)
                         if kind == "420":
-                            y_raw, cb_raw, cr_raw = payload  # type: ignore[misc]
                             gpu.submit_420_async(
                                 bank,
-                                y_raw,
-                                cb_raw,
-                                cr_raw,
+                                None,
+                                None,
+                                None,
                                 src_bits=src_bits,
                                 full_range=is_full,
-                                chroma_mode=cfg.chroma_mode,
+                                chroma_mode=eff_chroma_mode,
                                 wgif_radius=cfg.wgif_radius,
                                 wgif_eps=cfg.wgif_eps,
                                 ycbcr_matrix=ymat,
                                 enable_deband=enable_deband,
+                                deband_mode=cfg.deband_mode,
+                                bm3d_sigma=cfg.bm3d_sigma,
+                                highlight_reconstruct=cfg.highlight_reconstruct,
                                 color_params=cp,
                             )
                         else:
                             gpu.submit_rgb16_async(
                                 bank,
-                                payload,  # type: ignore[arg-type]
+                                None,
+                                ycbcr_matrix=ymat,
                                 enable_deband=enable_deband,
+                                deband_mode=cfg.deband_mode,
+                                bm3d_sigma=cfg.bm3d_sigma,
+                                highlight_reconstruct=cfg.highlight_reconstruct,
                                 color_params=cp,
                             )
                         if pending is not None:
@@ -1187,40 +1463,43 @@ def convert_ai_to_di(
                             _handle_metal_output(p_idx, out_arr, p_sample)
                         pending_df = (c_idx, bank, c_sample)
 
-                    for idx, (kind, payload, src_bits, is_full, ymat) in enumerate(
-                        raw_metal_iter
-                    ):
+                    for idx, (kind, payload, src_bits, is_full, ymat) in enumerate(raw_metal_iter):
                         slot = idx % max_win
                         prev_slot = win_entries[-1][1] if win_entries else -1
                         sample_rgb = (
-                            _decode_sample_raw_rgb(kind, payload, src_bits, is_full, ymat)
+                            _decode_sample_raw_rgb(kind, payload, slot, src_bits, is_full, ymat)
                             if (idx == 0 or idx % 60 == 0)
                             else None
                         )
                         if kind == "420":
-                            y_raw, cb_raw, cr_raw = payload  # type: ignore[misc]
                             gpu.deflicker_push_420(
                                 slot,
                                 prev_slot,
-                                y_raw,
-                                cb_raw,
-                                cr_raw,
+                                None,
+                                None,
+                                None,
                                 src_bits=src_bits,
                                 full_range=is_full,
-                                chroma_mode=cfg.chroma_mode,
+                                chroma_mode=eff_chroma_mode,
                                 wgif_radius=cfg.wgif_radius,
                                 wgif_eps=cfg.wgif_eps,
                                 ycbcr_matrix=ymat,
                                 enable_deband=enable_deband,
+                                deband_mode=cfg.deband_mode,
+                                bm3d_sigma=cfg.bm3d_sigma,
+                                highlight_reconstruct=cfg.highlight_reconstruct,
                                 frame_idx=idx,
                             )
                         else:
                             gpu.deflicker_push_rgb16(
                                 slot,
                                 prev_slot,
-                                payload,  # type: ignore[arg-type]
+                                None,
                                 ycbcr_matrix=ymat,
                                 enable_deband=enable_deband,
+                                deband_mode=cfg.deband_mode,
+                                bm3d_sigma=cfg.bm3d_sigma,
+                                highlight_reconstruct=cfg.highlight_reconstruct,
                                 frame_idx=idx,
                             )
                         win_entries.append((idx, slot, sample_rgb, ymat))
@@ -1229,9 +1508,7 @@ def convert_ai_to_di(
                             center_pos = next_emit_idx - win_entries[0][0]
                             c_idx, _, c_sample_rgb, c_ymat = win_entries[center_pos]
                             active_slots = [e[1] for e in win_entries]
-                            _emit_df_async(
-                                c_idx, c_sample_rgb, c_ymat, active_slots, center_pos
-                            )
+                            _emit_df_async(c_idx, c_sample_rgb, c_ymat, active_slots, center_pos)
                             next_emit_idx += 1
                             while win_entries and win_entries[0][0] < next_emit_idx - R:
                                 win_entries.popleft()
@@ -1240,9 +1517,7 @@ def convert_ai_to_di(
                         center_pos = next_emit_idx - win_entries[0][0]
                         c_idx, _, c_sample_rgb, c_ymat = win_entries[center_pos]
                         active_slots = [e[1] for e in win_entries]
-                        _emit_df_async(
-                            c_idx, c_sample_rgb, c_ymat, active_slots, center_pos
-                        )
+                        _emit_df_async(c_idx, c_sample_rgb, c_ymat, active_slots, center_pos)
                         next_emit_idx += 1
                         while win_entries and win_entries[0][0] < next_emit_idx - R:
                             win_entries.popleft()
@@ -1251,7 +1526,11 @@ def convert_ai_to_di(
                         p_idx, p_bank, p_sample = pending_df
                         out_arr = gpu.collect_async(p_bank, output_mode)
                         _handle_metal_output(p_idx, out_arr, p_sample)
+            finally:
+                if owns_gpu:
+                    gpu.close()
         else:
+            _, resolved_ymat = _resolve_input_yuv_params(info, inp, cfg.full_range_input)
             raw_iter = _iter_input_frames_rgb(
                 info,
                 inp,
@@ -1261,23 +1540,32 @@ def convert_ai_to_di(
                 full_range_override=cfg.full_range_input,
                 max_frames=cfg.max_frames,
             )
-            frame_stream = _iter_temporally_enhanced_frames(raw_iter, cfg, inp.ycbcr_matrix)
+            # V-1: 传入自动检测的 resolved_ymat (BT709/BT601/BT2020)
+            frame_stream = _iter_temporally_enhanced_frames(raw_iter, cfg, resolved_ymat)
 
             for idx, raw_rgb, prepped_rgb in frame_stream:
+                if cfg.auto_cdl and auto_cdl_sample_lin is None:
+                    auto_cdl_sample_lin = transform._decode_input(prepped_rgb)
+
                 lin_dst = transform.forward_to_target_linear(prepped_rgb)
-                # 对 HDR 目标实时计算符合 CTA-861.3 标准的 MaxCLL 与 MaxFALL (cd/m^2)
                 if preset.encoding_kind in ("hdr_pq", "hdr_hlg"):
-                    nits_rgb = np.maximum(lin_dst, 0.0) * transform.hdr_diffuse_nits
+                    nits_scale = (
+                        203.0
+                        if preset.target_transfer.upper() == "PQ_ST2084_203"
+                        else transform.hdr_diffuse_nits
+                    )
+                    nits_rgb = np.clip(np.maximum(lin_dst, 0.0) * nits_scale, 0.0, 10000.0)
                     frame_max_c = np.max(nits_rgb, axis=-1)
                     measured_max_cll_nits = max(
                         measured_max_cll_nits, float(np.max(frame_max_c))
                     )
                     measured_max_fall_nits = max(
-                        measured_max_fall_nits, float(np.mean(frame_max_c))
+                        measured_max_fall_nits, float(np.mean(frame_max_c, dtype=np.float64))
                     )
 
                 di_rgb = transform._encode_target(lin_dst)
-                if apply_dither:
+                # M-1: 视频直通路径不在 RGB 层提前抖动，而是在 TV Range YCbCr 码字层单次抖动
+                if is_seq and apply_dither:
                     di_out = fin.apply_tpdf_blue_noise_dither(
                         di_rgb,
                         bit_depth=target_bit_depth,
@@ -1309,6 +1597,18 @@ def convert_ai_to_di(
 
                 if is_seq:
                     _write_seq_frame(idx, di_out)
+                elif use_direct_yuv:
+                    y_p, cb_p, cr_p = fin.quantize_rgb_to_tv_ycbcr_planes(
+                        di_out,
+                        matrix=out_ycbcr_mat,
+                        bit_depth=target_bit_depth,
+                        subsampling=str(codec_info["subsampling"]),
+                        chroma_siting=chroma_siting,
+                        apply_dither=apply_dither,
+                        tile=blue_tile,
+                        temporal_frame_idx=idx,
+                    )
+                    _emit_video_planes(y_p, cb_p, cr_p)
                 else:
                     assert ffmpeg_writer is not None
                     ffmpeg_writer.write_frame(di_out)
@@ -1317,8 +1617,85 @@ def convert_ai_to_di(
                 if progress_cb:
                     progress_cb(frame_count, cfg.max_frames or info.nb_frames)
     finally:
+        if tmp_hdr_yuv_fp is not None:
+            tmp_hdr_yuv_fp.close()
         if ffmpeg_writer is not None:
             ffmpeg_writer.close()
+
+    # M-2: 对 HDR10 hevc10 用全片真实测算的 MaxCLL,MaxFALL 启动 x265 编码器写入标准 SEI
+    if defer_hdr_hevc and tmp_hdr_yuv_path is not None:
+        try:
+            if frame_count > 0 and tmp_hdr_yuv_path.exists():
+                cll_int = max(1, int(round(measured_max_cll_nits)))
+                fall_int = max(1, int(round(measured_max_fall_nits)))
+                ffmpeg_writer = FFmpegMasterWriter(
+                    output_path=out_path,
+                    width=info.width,
+                    height=info.height,
+                    fps=info.fps,
+                    codec=codec,
+                    nclc=preset.nclc_hint,
+                    timecode=ff_timecode,
+                    audio_source=input_path if (cfg.keep_audio and info.has_audio) else None,
+                    hdr_master_display_x265=hdr_master_x265,
+                    hdr_max_cll_x265=f"{cll_int},{fall_int}",
+                    hw_encode=cfg.hw_encode,
+                    direct_yuv=True,
+                    chroma_siting=chroma_siting,
+                )
+                try:
+                    assert ffmpeg_writer._proc is not None and ffmpeg_writer._proc.stdin is not None
+                    with open(tmp_hdr_yuv_path, "rb") as rf:
+                        while True:
+                            chunk = rf.read(4 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            ffmpeg_writer._proc.stdin.write(chunk)
+                finally:
+                    ffmpeg_writer.close()
+        finally:
+            try:
+                if tmp_hdr_yuv_path.exists():
+                    tmp_hdr_yuv_path.unlink()
+            except OSError:
+                pass
+
+    # M-2: 将二进制 gama / SMPTE ST 2086 mdcv / 实测动态 clli 原子直接注入 .mov / .mp4 视频样本描述表 (stsd)
+    mdcv_atom_bytes = fin.build_qt_mdcv_atom(
+        mdef.rx,
+        mdef.ry,
+        mdef.gx,
+        mdef.gy,
+        mdef.bx,
+        mdef.by,
+        mdef.wx,
+        mdef.wy,
+        max_nits=transform.peak_nits,
+        min_nits=0.005,
+    )
+    gama_atom_bytes = (
+        fin.build_qt_gama_atom(preset.qt_gamma_atom)
+        if preset.qt_gamma_atom is not None
+        else None
+    )
+    clli_atom_bytes = (
+        fin.build_qt_clli_atom(
+            int(round(measured_max_cll_nits)), int(round(measured_max_fall_nits))
+        )
+        if preset.encoding_kind in ("hdr_pq", "hdr_hlg")
+        else None
+    )
+    qt_atoms_injected = False
+    if not is_seq and out_path.suffix.lower() in (".mov", ".mp4", ".m4v"):
+        atoms_to_inject: List[bytes] = []
+        if gama_atom_bytes is not None:
+            atoms_to_inject.append(gama_atom_bytes)
+        if preset.encoding_kind in ("hdr_pq", "hdr_hlg") or out_path.suffix.lower() == ".mov":
+            atoms_to_inject.append(mdcv_atom_bytes)
+        if clli_atom_bytes is not None:
+            atoms_to_inject.append(clli_atom_bytes)
+        if atoms_to_inject:
+            qt_atoms_injected = inject_qt_video_sample_atoms(out_path, atoms_to_inject)
 
     elapsed_sec = time.perf_counter() - t_start
     video_encoder_used = (
@@ -1360,14 +1737,39 @@ def convert_ai_to_di(
         lut_tetra_mae = float(np.mean(np.abs(via_lut - sample_disp)))
 
     cdl_path_str: Optional[str] = None
+    cdl_sop_values: Optional[dict] = None
     if cfg.emit_cdl:
         cdl_path = Path(f"{sidecar_base}.cdl")
+        if cfg.auto_cdl and auto_cdl_sample_lin is not None:
+            slope_v, offset_v, power_v, sat_v = cs.estimate_auto_cdl_jzazbz(
+                auto_cdl_sample_lin, gamut_key=inp.gamut
+            )
+            desc_cdl = f"JIORU AI-to-DI Auto-Estimated JzAzBz CDL ({preset.label})"
+        else:
+            slope_v, offset_v, power_v, sat_v = (
+                (1.0, 1.0, 1.0),
+                (0.0, 0.0, 0.0),
+                (1.0, 1.0, 1.0),
+                1.0,
+            )
+            desc_cdl = f"JIORU AI-to-DI Base CDL ({preset.label})"
         write_asc_cdl_xml(
             cdl_path,
             shot_id=Path(input_path).stem,
-            description=f"JIORU AI-to-DI Base CDL ({preset.label})",
+            slope=slope_v,
+            offset=offset_v,
+            power=power_v,
+            saturation=sat_v,
+            description=desc_cdl,
         )
         cdl_path_str = str(cdl_path)
+        cdl_sop_values = {
+            "auto_estimated": bool(cfg.auto_cdl),
+            "slope": list(slope_v),
+            "offset": list(offset_v),
+            "power": list(power_v),
+            "saturation": sat_v,
+        }
 
     should_emit_amf = (
         cfg.emit_amf
@@ -1404,25 +1806,12 @@ def convert_ai_to_di(
             *preset.nclc_hint, is_mp4_nclx=(codec == "hevc10")
         ).hex(),
         "pasp": fin.build_qt_pasp_atom(1, 1).hex(),
-        "mdcv_st2086": fin.build_qt_mdcv_atom(
-            mdef.rx,
-            mdef.ry,
-            mdef.gx,
-            mdef.gy,
-            mdef.bx,
-            mdef.by,
-            mdef.wx,
-            mdef.wy,
-            max_nits=transform.peak_nits,
-            min_nits=0.005,
-        ).hex(),
+        "mdcv_st2086": mdcv_atom_bytes.hex(),
     }
-    if preset.qt_gamma_atom is not None:
-        qt_atoms["gama"] = fin.build_qt_gama_atom(preset.qt_gamma_atom).hex()
-    if preset.encoding_kind in ("hdr_pq", "hdr_hlg"):
-        qt_atoms["clli"] = fin.build_qt_clli_atom(
-            int(round(measured_max_cll_nits)), int(round(measured_max_fall_nits))
-        ).hex()
+    if gama_atom_bytes is not None:
+        qt_atoms["gama"] = gama_atom_bytes.hex()
+    if clli_atom_bytes is not None:
+        qt_atoms["clli"] = clli_atom_bytes.hex()
 
     mxf_transfer_key = (
         "PQ_ST2084"
@@ -1449,6 +1838,9 @@ def convert_ai_to_di(
 
     n_b_samples = max(1, banding_samples)
     n_rt_samples = max(1, roundtrip_samples)
+    if out_min_val == float("inf"):
+        out_min_val, out_max_val = 0.0, 0.0
+
     passport = {
         "schema": "jioru.ai2di.passport.v1",
         "source": asdict(info),
@@ -1456,6 +1848,7 @@ def convert_ai_to_di(
             "compute_backend": compute_backend_label,
             "video_encoder": video_encoder_used,
             "hw_encode": bool(cfg.hw_encode and video_encoder_used == "prores_videotoolbox"),
+            "direct_yuv_single_dither": use_direct_yuv,
             "elapsed_sec": round(elapsed_sec, 3),
             "effective_fps": round(frame_count / max(elapsed_sec, 1e-6), 2),
             "direction_mode": transform.direction_mode,
@@ -1475,15 +1868,18 @@ def convert_ai_to_di(
             "deband": cfg.deband_mode if cfg.deband else "none",
             "deflicker": cfg.deflicker,
             "bm3d_sigma": cfg.bm3d_sigma,
+            "highlight_reconstruct": cfg.highlight_reconstruct,
             "rolloff_mode": effective_rolloff,
             "tone_map": transform.tone_map,
+            "sat_preserve": transform.sat_preserve,
             "aces_standard_version": "2.1.0",
             "peak_nits": transform.peak_nits,
             "hdr_diffuse_nits": transform.hdr_diffuse_nits,
             "gamut_compression": transform.gamut_compress,
             "cat_method": cfg.cat_method,
             "tpdf_blue_noise_dither": apply_dither,
-            "timecode_start": cfg.timecode,
+            "timecode_start": ff_timecode,
+            "drop_frame_timecode": is_drop_frame,
         },
         "outputs": {
             "primary_path": str(out_path),
@@ -1491,6 +1887,7 @@ def convert_ai_to_di(
             "files_sample": written_files[:5],
             "viewing_restore_lut": lut_path_str,
             "asc_cdl": cdl_path_str,
+            "asc_cdl_params": cdl_sop_values,
             "aces_amf": amf_path_str,
         },
         "verification": {
@@ -1520,6 +1917,7 @@ def convert_ai_to_di(
         },
         "professional_metadata": {
             "nclc_cicp": list(preset.nclc_hint),
+            "quicktime_atoms_injected": qt_atoms_injected,
             "quicktime_atoms_hex": qt_atoms,
             "mxf_cdci_descriptor": mxf_desc,
             "exr_attributes": last_exr_meta
@@ -1528,6 +1926,7 @@ def convert_ai_to_di(
                 fps_num=info.fps_num,
                 fps_den=info.fps_den,
                 timecode_hmsf=tc_base,
+                drop_frame=is_drop_frame,
                 is_aces_ap0=preset.is_aces_ap0,
             ),
         },
@@ -1539,3 +1938,4 @@ def convert_ai_to_di(
         passport["outputs"]["color_passport"] = str(passport_path)
 
     return passport
+

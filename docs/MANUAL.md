@@ -24,10 +24,10 @@
 - **高光硬裁切与扩散帧间闪烁**：高光直顶 `1.0` 无滚落空间，静态区域逐帧呼吸抖动。
 
 `jioru-ai2di` 站在调色台前面半步，充当 **AI 素材工业入库清洗闸机（AI Ingest / Pre-DI Sanitizer）**：
-- **纯数学确定性**：不做任何扩散重绘或 AI 脑补，绝不改变画面构图与细节真实性；
-- **100% 本地离线**：零云端上传、零调用费用，保护商业项目素材机密；
-- **严格可逆锚定**：所有转换围绕 18% 中灰精确锚定，并自动生成配套 33³ `.cube` 监看还原 LUT、ASC CDL、ACES 2.1 AMF 与 JSON 质检护照；
-- **Apple Silicon 极速加速**：原生 Metal GPU 着色器提供 100×~120× 纯计算加速，配合 Apple VideoToolbox 硬件 ProRes 引擎，240 帧全功能端到端仅需约 3 秒。
+- **纯数学确定性 & 100% 本地离线**：不做任何扩散重绘或 AI 脑补，绝不改变画面构图与细节真实性，零云端上传、零调用费用；
+- **暗部轮廓刚性保护**：默认 `--input-profile rec709` 严格采用带线性趾部的 ITU-R BT.709 Scene OETF（`y < 0.081` 走 `y / 4.5`），且去色带与 `--deflicker` 均内置 `I < 0.12` 暗部自适应门限收窄（最低 `0.25×`），强力消除天空断层的同时绝不抹平人物下颌线与深色衣褶；
+- **严格可逆锚定**：所有转换围绕 18% 中灰精确锚定，自动生成配套 33³ `.cube` 监看还原 LUT、ASC CDL（支持 `--auto-cdl`）、ACES 2.1 AMF 与 JSON 质检护照；
+- **Apple Silicon 极速加速**：全部 25 色域 × 33 传递曲线、WGIF / `guided_rgb`、去色带、三层金字塔光流 NLM、CBM3D、高光重建及片上 `MaxCLL`/`MaxFALL` 归约均原生运行在 `float32` Metal GPU 管线上，提供 100×~120× 纯计算加速，配合 VideoToolbox 硬件 ProRes，240 帧全功能端到端仅需约 3 秒。
 
 ---
 
@@ -79,48 +79,51 @@ jioru-ai2di doctor
 
 #### 第 1 组：输入与目标色彩空间
 - `--input-profile`（默认 `rec709`）：声明源素材色彩编码。
-  - 普通 AI 导出的 MP4/MOV 视频选 **`rec709`**（ITU-R BT.709 Scene OETF，带暗部线性趾部，防止暗部被压死）；
-  - AI 导出的 PNG / WebP / JPG 静帧选 **`srgb`**；
+  - 普通 AI 导出的 MP4/MOV 视频选 **`rec709`**（ITU-R BT.709 Scene OETF，带暗部线性趾部 `y < 0.081 -> y / 4.5`，防止暗部被压死）；
+  - AI 导出的 8/16-bit PNG / TIFF / WebP / JPG 静帧选 **`srgb`**（16-bit PNG/TIFF 与 `.exr`/`.dpx` 自动走高精度 16-bit/浮点读取）；
   - 若明确是纯 Gamma 2.4 / BT.1886 监视器输出选 `gamma24`；
-  - 若反向把实拍 Log 或 HDR10 下变换成 SDR，可选 `dwg-di`、`arri-logc4`、`sony-slog3`、`apple-log2`、`hdr10-pq`、`bt2020-hlg`、`acescg` 等。
-- `--preset`（默认 `arri-logc4`）：选择 23 套内置目标预设之一（详见第 4 章）。
-- `--target-gamut` / `--target-transfer`：自由组合覆盖任意 **25 种色域 × 33 种传递曲线**。
-- `--cat`（默认 `BRADFORD`）：跨白点色适应矩阵（如 D65→D60 ACES、D65→D50 ProPhoto RGB、D65→DCI）。
+  - 若反向把实拍 Log 或 HDR10 下变换成 SDR，可选 `dwg-di`、`arri-logc4`、`sony-slog3`、`apple-log2`、`hdr10-pq`、`bt2020-hlg`、`acescg` 等（相机 Log / HDR 输入完整保留超白 `>1.0` 与负线性趾部 `<0.0` 无损往返）。
+- `--preset`（默认 `arri-logc4`）：选择 23 套内置目标预设之一（通用调色推荐 `dwg-di`，详见第 4 章）。
+- `--target-gamut` / `--target-transfer`：自由组合覆盖任意 **25 种色域 × 33 种传递曲线**（Metal GPU 与 CPU 全量原生支持，含归一化 `[0, 1]` `STOPS`）。
+- `--cat`（默认 `BRADFORD`）：跨白点色适应矩阵，支持 `BRADFORD`、`BRADFORD_NONLINEAR`、`CAT02`、`CAT16`、`VON_KRIES`、`SHARP`、`CMCCAT2000`、`BIANCO2010`、`XYZ_SCALING`。
 
 #### 第 2 组：视觉精修与信号修复
-- `--chroma-mode`（默认 `auto`）：4:2:0→4:4:4 色度重建模式。`auto` 在 4:2:0 输入时自动启用 **`wgif`**（亮度引导滤波），可选 `guided`（标准引导滤波）、`cosited`（仅 3:1/1:3 定位上采样）、`direct`（由 FFmpeg 解码直通）。
+- `--chroma-mode`（默认 `auto`）：4:2:0→4:4:4 色度重建模式。`auto` 在 4:2:0 输入时自动启用 **`wgif`**（亮度引导滤波），可选 `guided`（标准引导滤波）、**`guided_rgb`**（3×3 RGB 协方差引导，消除等亮度红/蓝边缘渗色）、`cosited`（3:1/1:3 定位上采样）、`direct`（由 FFmpeg 解码直通）。
 - `--wgif-radius`（默认 `2`）/ `--wgif-eps`（默认 `1e-4`）：WGIF 窗口半径与边缘正则项。
-- `--deband-mode`（默认 `multi_radius`）：去色带模式。`multi_radius` 执行 `(6, 12, 18)` 三半径对称四点去色带并启用暗部自适应保护；可选 `single_radius` 或 `none`（`--no-deband`）。
-- `--deflicker`（默认关闭）：启用双向 TV-L1 代理光流 + 多跳时域 NLM 去闪烁。扩散模型生成的视频存在轻微画面抖动/闪烁时强烈建议开启。
+- `--deband-mode`（默认 `multi_radius`）：去色带模式。`multi_radius` 采用跨通道共享空间采样偏移 `(dx, dy)` 执行 `(6, 12, 18)` 三半径对称四点去色带，配合单通道独立暗部自适应轮廓保护（`I < 0.12` 最低收窄至 `0.25×`），消除伪彩斑并保住暗部边缘；可选 `single_radius` 或 `none`（`--no-deband`）。
+- `--deflicker`（默认关闭）：启用 `60p → 120p → 240p` **三层金字塔双向 TV-L1 光流 + `3×3` Patch SAD + 闭环遮挡抑制 + 暗部轮廓保护时域 NLM 去闪烁**。扩散模型生成的视频存在轻微画面抖动/闪烁时强烈建议开启。
 - `--deflicker-radius`（默认 `1`）：单侧融合帧数（`1` = 前后共 3 帧窗口，`2` = 5 帧窗口；常量内存流式滑窗，不会随视频时长膨胀内存）。
-- `--bm3d-sigma`（默认 `0.0`）：可选两阶段 BM3D 空域协同去噪（建议 `0.01~0.025`，仅 CPU 后端支持）。
+- `--bm3d-sigma`（默认 `0.0`）：可选 **CBM3D 亮度共享协同去噪**（带 `Y > 0.4` 高光纹理保护，建议 `0.01~0.025`，**Metal GPU 与 CPU 双端原生支持**）。
+- `--highlight-reconstruct`（默认关闭）：利用未裁切通道梯度恢复 AI 单通道过曝死白高光边缘细节。
 
 #### 第 3 组：色调映射、色域压缩与高光控制
 - `--tone-map`（默认 `rational`）：
-  - `rational`：严格解析闭式可逆有理色调曲线，18% 中灰锚定，往返误差 `0.00e+00`；
-  - `aces21`：ASWF ACES 2.1 SSTS 单级阶调曲线（Michaelis-Menten + Flare 补偿），适合原生 ACES 2.0/2.1 工作流与电影级下变换。
-- `--gamut-compress`（默认跟随预设，非 Rec.709 全部为 `aces21`）：
+  - `rational`：严格解析闭式可逆有理色调曲线，18% 中灰锚定，配合 `--sat-preserve`（默认 `0.5`，范围 `0..1`）实现可逆保色相高光向白点自然去饱和，并对超白输入执行物理极点安全锚定；
+  - `aces21`：ASWF ACES 2.1 单遍 Hellwig CAM16 `JMh` 明度轴 $J$ SSTS 阶调曲线 + 焦点射线色域压缩，适合原生 ACES 2.0/2.1 工作流与电影级下变换。
+- `--gamut-compress`（默认跟随预设启用 `aces21`；当子集色域 `sdr_to_sdr` 如 `srgb -> adobe-rgb`、`rec709 -> p3-d65` 转换矩阵无负元素时自动设为 `none` 实现 1:1 零偏色）：
   - `aces21`：ACES 2.1 Hellwig 2022 / CAM16 JMh 360° 感知等色相色域软压缩（零蓝变紫、严格可逆）；
   - `aces13`：AMPAS ACES 1.3 参考色域压缩；
   - `rational`：通用一阶 $C^1$ 有理软压缩；
   - `none`：关闭色域压缩。
 - `--rolloff`（默认 `aces_roll_white`）：高光硬裁切柔化（SDR→SDR 时自动为 `none` 保持 1:1 忠实度；可选 `soft_knee` 或 `none`）。
 - `--src-max-nits`：SDR 展宽为 Log/HDR 时的目标峰值亮度（默认 `1000.0`，HDR 母版可设 `4000.0`）。
-- `--hdr-diffuse-nits`（默认 `100.0`）：PQ 参考白亮度（影院基准 `100.0`，广电 ITU-R BT.2408 可设 `203.0`）。
+- `--hdr-diffuse-nits`（默认 `100.0`）：PQ 参考白亮度（影院基准 `100.0`，广电 ITU-R BT.2408 可设 `203.0`）；HLG 自动执行可逆 ITU-R BT.2100 系统 OOTF。
 - `--no-dither`：关闭 128×128 周期蓝噪声 TPDF 抖动（线性 EXR 和 16-bit TIFF/PNG 自动关闭）。
 
 #### 第 4 组：封装编码与硬件加速
 - `--codec`（默认跟随预设）：支持 12 种封装：
   - 视频母版：`prores4444` (12-bit 4:4:4)、`prores4444xq` (12-bit 4:4:4 XQ)、`prores422hq` (10-bit 4:2:2)、`dnxhr-444` (10-bit 4:4:4)、`dnxhr-hqx` (10-bit 4:2:2)、`hevc10` (10-bit HDR10 MP4)、`ffv1-12bit` (12-bit 无损 MKV)；
-  - 图像序列：`exr16f` (16-bit Half-Float ZIP OpenEXR)、`dpx10` / `dpx16` (SMPTE ST 268 DPX 2.0)、`tiff16` / `png16` (16-bit 无损 RGB48)。
-- `--backend`（默认 `auto`）：`auto` | `metal` | `cpu`。
+  - 图像序列：`exr16f` (16-bit Half-Float ZIP OpenEXR)、`dpx10` / `dpx16` (SMPTE ST 268 DPX 2.0)、`tiff16` / `png16` (16-bit 无损 RGB48)；
+  - 4:4:4 编码直出 TV Range YCbCr 单次蓝噪声抖动码字（消除二次量化拍频）；4:2:2/4:2:0 采用 ITU-R `[1, 2, 1]/4` 抗混叠共址滤波（HDR10 `hevc10` 自动对齐 `topleft` 色度定位并注入 `x265` 实测 `max-cll` SEI）；`.mov`/`.mp4` 封装收尾自动注入二进制 `gama`（`rec709-a` 写 `1.961`）、ST 2086 `mdcv` 与实测动态 `clli` 盒子。
+- `--backend`（默认 `auto`）：`auto` | `metal` | `cpu`（Apple Silicon 自动预编译缓存 `.metallib` 并复用 `MetalContextPool`）。
 - `--hw-encode`：启用 Apple VideoToolbox 硬件 ProRes 媒体引擎（`prores_videotoolbox`，支持 `prores422hq` / `prores4444` / `prores4444xq`）。
 - `--full-range` / `--video-range`：强制覆写输入 YUV 电平范围（默认自动探测）。
-- `--timecode`（默认 `01:00:00:00`）/ `--no-audio`：SMPTE 起始时间码与源音频透传控制。
+- `--timecode`（默认 `01:00:00:00`）/ `--no-audio`：SMPTE 起始时间码与源音频透传控制；在 `29.97` / `59.94` fps 下传入 `;` 分隔符（如 `01:00:00;00`）自动启用 SMPTE ST 12-1 丢帧时间码跳帧与 DPX/EXR `drop_frame` 标志。
 
 #### 第 5 组：配套交付件 (Sidecars) 与质检
-- 自动生成：**`*_viewing_restore.cube`**（33³ 监看还原 LUT）、**`*.cdl`**（ASC CDL v1.2 XML）、**`*_passport.json`**（含元数据、往返 MAE、色带指数前后对比与 HDR MaxCLL/MaxFALL）；
-- 对 ACES 类别预设或 `--tone-map aces21` 时自动生成 **`*.amf`**（ACES 2.1 AMF v2.0 XML），也可用 `--emit-amf` / `--no-amf` 强制开关。
+- 自动生成：**`*_viewing_restore.cube`**（33³ 监看还原 LUT）、**`*.cdl`**（ASC CDL v1.2 XML）、**`*_passport.json`**（含元数据、往返 MAE、色带指数前后对比与片上实测 HDR MaxCLL/MaxFALL）；
+- `--auto-cdl`：基于 `JzAzBz` 恒定亮度空间自动测算源素材黑位底偏与中灰曝光偏移写入 `.cdl` Sidecar（不改动母版像素）；
+- 对 ACES 类别预设或 `--tone-map aces21` 时自动生成 **`*.amf`**（ACES 2.1 AMF v2.0 XML），也可用 `--emit-amf` / `--no-amf` 强制开关；`.cdl` 与 `.amf` 自动对文件名/镜头名执行 XML 实体转义（支持含 `&` 等特殊字符路径）。
 
 #### 第 6 组：批量与输出控制
 - `batch` 专属选项：

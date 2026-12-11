@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Dict, Tuple
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,24 @@ class TargetPreset:
     is_aces_ap0: bool
     nclc_hint: Tuple[int, int, int]  # (primaries, transfer, matrix)
     qt_gamma_atom: float | None = None  # 例如 Rec.709-A 写入 gama=1.961
+
+
+def resolve_default_gamut_compress(
+    preset: TargetPreset,
+    direction_mode: str,
+    m_src_to_dst: np.ndarray,
+    tol: float = -1e-6,
+) -> str:
+    """
+    当 sdr_to_sdr 且源->目标 3x3 线性矩阵全非负（源色域是目标色域的子集，如 sRGB->AdobeRGB、
+    Rec.709->P3-D65 / BT.2020 或同色域 Rec.709->Rec.709）时，自动跳过色域软压缩保证零偏色；
+    反之若宽色域转窄色域（如 P3-D65->Rec.709，矩阵含负元素）则自动启用 aces21 软压缩防硬裁切。
+    """
+    if direction_mode == "sdr_to_sdr":
+        if bool(np.all(np.asarray(m_src_to_dst) >= tol)):
+            return "none"
+        return preset.gamut_compress if preset.gamut_compress != "none" else "aces21"
+    return preset.gamut_compress
 
 
 INPUT_PROFILES: Dict[str, InputProfile] = {

@@ -1,9 +1,9 @@
 """
 高阶精修与专业交付核心模块:
-1. 4:2:0 -> 4:4:4 色度重建 (3:1/1:3 MPEG-2 色度定位上采样 + 标准引导滤波 / WGIF / 3x3 彩色引导滤波 + YCbCr<->RGB 矩阵)
-2. 随机多半径去色带 (单半径与多半径对称四点去色带 + 暗部自适应保护) + 频谱整形周期蓝噪声 TPDF 抖动量化
-3. 高光硬裁切柔和膝点滚落 (ACES roll_white_fwd/rev、通用幂次有理肩部滚落、通用 C2 保色相 tanh 膝点滚落)
-4. 专业封装元数据字节级编码器 (MOV/MP4 colr/nclc/nclx/gama/mdcv/clli/pasp、MXF CDCI/UL/ST2086、DPX 2.0 2048B 头、EXR ACES 属性)
+1. 4:2:0 -> 4:4:4 色度重建 (3:1/1:3 MPEG-2 & Top-Left 色度定位上采样 + 双通道融合 WGIF / 标准引导滤波 / 3x3 彩色引导滤波 + YCbCr<->RGB 矩阵)
+2. 随机多半径去色带 (共享空间采样偏移 + 逐通道独立暗部自适应轮廓保护 shadow_protect=True) + 频谱整形周期蓝噪声 TPDF 抖动量化
+3. 高光硬裁切柔和膝点滚落与未饱和通道梯度引导过曝高光重建 (--highlight-reconstruct)
+4. 抗混叠共址色度降采样 + 单次 TV Range YCbCr 码字量化与专业封装二进制元数据编码器 (MOV/MP4 colr/gama/mdcv/clli/pasp、MXF、DPX 2.0、EXR)
 """
 
 from __future__ import annotations
@@ -15,10 +15,16 @@ import numpy as np
 from scipy.ndimage import uniform_filter
 
 
+def _as_float(x) -> np.ndarray:
+    a = np.asarray(x)
+    if a.dtype == np.float32:
+        return a
+    return a.astype(np.float64, copy=False)
+
+
 # =============================================================================
 # 1. 4:2:0 -> 4:4:4 色度上采样、引导滤波族与 YCbCr <-> RGB 转换
 # =============================================================================
-# 常用 YCbCr 亮度系数 (Kr, Kb)
 YCBCR_COEFFS: Dict[str, Tuple[float, float]] = {
     "BT709": (0.2126, 0.0722),
     "BT601": (0.2990, 0.1140),
@@ -33,29 +39,35 @@ def ycbcr_to_rgb(
     matrix: str = "BT709",
 ) -> np.ndarray:
     """
-    归一化浮点 Y in [0, 1], Cb/Cr in [-0.5, 0.5] -> RGB in [0, 1]（不硬裁切以保留超域信息供后续处理）。
+    归一化浮点 Y in [0, 1], Cb/Cr in [-0.5, 0.5] -> RGB（不硬裁切以保留超白/超黑与超域信息供后续处理）。
     """
     kr, kb = YCBCR_COEFFS[matrix.upper()]
     kg = 1.0 - kr - kb
-    Y = np.asarray(y, dtype=np.float64)
-    Cb = np.asarray(cb, dtype=np.float64)
-    Cr = np.asarray(cr, dtype=np.float64)
-    r = Y + 2.0 * (1.0 - kr) * Cr
-    b = Y + 2.0 * (1.0 - kb) * Cb
-    g = Y - (2.0 * kb * (1.0 - kb) / kg) * Cb - (2.0 * kr * (1.0 - kr) / kg) * Cr
-    return np.stack([r, g, b], axis=-1)
+    Y = _as_float(y)
+    dtype = Y.dtype
+    Cb = np.asarray(cb, dtype=dtype)
+    Cr = np.asarray(cr, dtype=dtype)
+    c_cr_r = float(2.0 * (1.0 - kr))
+    c_cb_b = float(2.0 * (1.0 - kb))
+    c_cb_g = float(2.0 * kb * (1.0 - kb) / kg)
+    c_cr_g = float(2.0 * kr * (1.0 - kr) / kg)
+    r = Y + c_cr_r * Cr
+    b = Y + c_cb_b * Cb
+    g = Y - c_cb_g * Cb - c_cr_g * Cr
+    return np.stack([r, g, b], axis=-1).astype(dtype, copy=False)
 
 
 def rgb_to_ycbcr(rgb: np.ndarray, matrix: str = "BT709") -> np.ndarray:
     """归一化浮点 RGB -> (H, W, 3) Y in [0, 1], Cb/Cr in [-0.5, 0.5]。"""
     kr, kb = YCBCR_COEFFS[matrix.upper()]
     kg = 1.0 - kr - kb
-    arr = np.asarray(rgb, dtype=np.float64)
+    arr = _as_float(rgb)
+    dtype = arr.dtype
     r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
-    y = kr * r + kg * g + kb * b
-    cb = (b - y) / (2.0 * (1.0 - kb))
-    cr = (r - y) / (2.0 * (1.0 - kr))
-    return np.stack([y, cb, cr], axis=-1)
+    y = float(kr) * r + float(kg) * g + float(kb) * b
+    cb = (b - y) * float(1.0 / (2.0 * (1.0 - kb)))
+    cr = (r - y) * float(1.0 / (2.0 * (1.0 - kr)))
+    return np.stack([y, cb, cr], axis=-1).astype(dtype, copy=False)
 
 
 def normalize_yuv_planes(
@@ -64,21 +76,26 @@ def normalize_yuv_planes(
     cr_raw: np.ndarray,
     bit_depth: int = 8,
     full_range: bool = False,
+    dtype=np.float64,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """将整型 Y/Cb/Cr 平面按 Video Range (SMPTE 有限电平) 或 Full Range 归一化为 Y in [0,1], Cb/Cr in [-0.5,0.5]。"""
-    y_f = np.asarray(y_raw, dtype=np.float64)
-    cb_f = np.asarray(cb_raw, dtype=np.float64)
-    cr_f = np.asarray(cr_raw, dtype=np.float64)
+    """将整型 Y/Cb/Cr 平面按 Video Range (SMPTE 有限电平，保留超白 Y>235 与超黑 Y<16) 或 Full Range 归一化。"""
+    y_f = np.asarray(y_raw, dtype=dtype)
+    cb_f = np.asarray(cb_raw, dtype=dtype)
+    cr_f = np.asarray(cr_raw, dtype=dtype)
     shift = bit_depth - 8
     if full_range:
-        scale = float((1 << bit_depth) - 1)
+        inv_scale = float(1.0 / ((1 << bit_depth) - 1))
         mid = float(1 << (bit_depth - 1))
-        return y_f / scale, (cb_f - mid) / scale, (cr_f - mid) / scale
+        return y_f * inv_scale, (cb_f - mid) * inv_scale, (cr_f - mid) * inv_scale
     y_black = float(16 << shift)
-    y_span = float(219 << shift)
+    inv_y_span = float(1.0 / (219 << shift))
     c_mid = float(128 << shift)
-    c_span = float(224 << shift)
-    return (y_f - y_black) / y_span, (cb_f - c_mid) / c_span, (cr_f - c_mid) / c_span
+    inv_c_span = float(1.0 / (224 << shift))
+    return (
+        (y_f - y_black) * inv_y_span,
+        (cb_f - c_mid) * inv_c_span,
+        (cr_f - c_mid) * inv_c_span,
+    )
 
 
 def unpack_yuv420_to_444_cosited(
@@ -88,25 +105,27 @@ def unpack_yuv420_to_444_cosited(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     4:2:0 -> 4:4:4 MPEG-2 / H.264 / Rec.709 (ColorSiting=6) 垂直 3:1/1:3 + 水平左对齐线性上采样。
-    支持奇数宽高裁剪安全处理。
+    支持奇数宽高裁剪安全处理与 float32/float64 原生类型保持。
     """
-    Y = np.asarray(y_plane, dtype=np.float64)
+    Y = _as_float(y_plane)
+    dtype = Y.dtype
     H, W = Y.shape
     ch, cw = cb_half.shape
 
+    idx = np.arange(ch)
+    idx_prev = np.maximum(idx - 1, 0)
+    idx_next = np.minimum(idx + 1, ch - 1)
+    cidx = np.arange(cw)
+    cidx_next = np.minimum(cidx + 1, cw - 1)
+
     def _up_plane(c: np.ndarray) -> np.ndarray:
-        c = np.asarray(c, dtype=np.float64)
-        v = np.empty((ch * 2, cw), dtype=np.float64)
-        idx = np.arange(ch)
-        idx_prev = np.maximum(idx - 1, 0)
-        idx_next = np.minimum(idx + 1, ch - 1)
+        c = np.asarray(c, dtype=dtype)
+        v = np.empty((ch * 2, cw), dtype=dtype)
         v[0::2] = 0.75 * c[idx] + 0.25 * c[idx_prev]
         v[1::2] = 0.75 * c[idx] + 0.25 * c[idx_next]
         v = v[:H, :]
 
-        out = np.empty((H, cw * 2), dtype=np.float64)
-        cidx = np.arange(cw)
-        cidx_next = np.minimum(cidx + 1, cw - 1)
+        out = np.empty((H, cw * 2), dtype=dtype)
         out[:, 0::2] = v[:, cidx]
         out[:, 1::2] = 0.5 * (v[:, cidx] + v[:, cidx_next])
         return out[:, :W]
@@ -121,8 +140,9 @@ def guided_filter_gray(
     eps: float = 1e-3,
 ) -> np.ndarray:
     """单通道标准引导滤波（带防除零下界 0.0001）。"""
-    I = np.asarray(guide, dtype=np.float64)
-    p = np.asarray(src, dtype=np.float64)
+    I = _as_float(guide)
+    dtype = I.dtype
+    p = np.asarray(src, dtype=dtype)
     ksize = 2 * radius + 1
 
     mean_I = uniform_filter(I, size=ksize, mode="reflect")
@@ -133,12 +153,12 @@ def guided_filter_gray(
     var_I = np.maximum(0.0, mean_II - mean_I * mean_I)
     cov_Ip = mean_Ip - mean_I * mean_p
 
-    a = cov_Ip / np.maximum(0.0001, var_I + eps)
+    a = cov_Ip / np.maximum(0.0001, var_I + float(eps))
     b = mean_p - a * mean_I
 
     mean_a = uniform_filter(a, size=ksize, mode="reflect")
     mean_b = uniform_filter(b, size=ksize, mode="reflect")
-    return mean_a * I + mean_b
+    return np.asarray(mean_a * I + mean_b, dtype=dtype)
 
 
 def weighted_guided_filter(
@@ -149,8 +169,9 @@ def weighted_guided_filter(
     delta: float = 1e-6,
 ) -> np.ndarray:
     """加权引导滤波 WGIF：边缘处方差大则有效正则项自动缩小，消除边缘色度光晕。"""
-    I = np.asarray(guide, dtype=np.float64)
-    p = np.asarray(src, dtype=np.float64)
+    I = _as_float(guide)
+    dtype = I.dtype
+    p = np.asarray(src, dtype=dtype)
     ksize = 2 * radius + 1
 
     mean_I = uniform_filter(I, size=ksize, mode="reflect")
@@ -161,15 +182,17 @@ def weighted_guided_filter(
     var_I = np.maximum(0.0, mean_II - mean_I * mean_I)
     cov_Ip = mean_Ip - mean_I * mean_p
 
-    norm_factor = float(np.mean(var_I + delta))
-    eps_eff = np.where(var_I < 1e-7, eps, eps * norm_factor / (var_I + delta))
+    norm_factor = float(np.mean(var_I, dtype=np.float64)) + float(delta)
+    eps_f = float(eps)
+    delta_f = float(delta)
+    eps_eff = np.where(var_I < 1e-7, eps_f, (eps_f * norm_factor) / (var_I + delta_f))
 
     a = cov_Ip / np.maximum(var_I + eps_eff, 1e-12)
     b = mean_p - a * mean_I
 
     mean_a = uniform_filter(a, size=ksize, mode="reflect")
     mean_b = uniform_filter(b, size=ksize, mode="reflect")
-    return mean_a * I + mean_b
+    return np.asarray(mean_a * I + mean_b, dtype=dtype)
 
 
 def guided_filter_color_3x3(
@@ -179,20 +202,22 @@ def guided_filter_color_3x3(
     eps: float = 1e-3,
     is_fp16_guard: bool = False,
 ) -> np.ndarray:
-    """三通道彩色引导滤波（对称 3x3 协方差伴随求逆 + FP32/FP16 行列式精度保护）。"""
-    I = np.asarray(guide_rgb, dtype=np.float64)
-    p = np.asarray(src, dtype=np.float64)
+    """三通道彩色引导滤波（对称 3x3 协方差伴随求逆 + FP32/FP16 行列式精度保护，解决等亮度彩边渗色）。"""
+    I = _as_float(guide_rgb)
+    dtype = I.dtype
+    p = np.asarray(src, dtype=dtype)
     ksize = 2 * radius + 1
     r, g, b = I[..., 0], I[..., 1], I[..., 2]
+    eps_f = float(eps)
 
     mr = uniform_filter(r, size=ksize, mode="reflect")
     mg = uniform_filter(g, size=ksize, mode="reflect")
     mb = uniform_filter(b, size=ksize, mode="reflect")
     mp = uniform_filter(p, size=ksize, mode="reflect")
 
-    s00 = np.maximum(0.0, uniform_filter(r * r, size=ksize, mode="reflect") - mr * mr) + eps
-    s11 = np.maximum(0.0, uniform_filter(g * g, size=ksize, mode="reflect") - mg * mg) + eps
-    s22 = np.maximum(0.0, uniform_filter(b * b, size=ksize, mode="reflect") - mb * mb) + eps
+    s00 = np.maximum(0.0, uniform_filter(r * r, size=ksize, mode="reflect") - mr * mr) + eps_f
+    s11 = np.maximum(0.0, uniform_filter(g * g, size=ksize, mode="reflect") - mg * mg) + eps_f
+    s22 = np.maximum(0.0, uniform_filter(b * b, size=ksize, mode="reflect") - mb * mb) + eps_f
     s01 = uniform_filter(r * g, size=ksize, mode="reflect") - mr * mg
     s02 = uniform_filter(r * b, size=ksize, mode="reflect") - mr * mb
     s12 = uniform_filter(g * b, size=ksize, mode="reflect") - mg * mb
@@ -209,8 +234,9 @@ def guided_filter_color_3x3(
     c22 = s00 * s11 - s01 * s01
 
     det = s00 * c00 + s01 * c01 + s02 * c02
-    det_min = 1e-7 if is_fp16_guard else 1e-14
-    inv_max = 1e7 if is_fp16_guard else 1e14
+    use_f32_guard = is_fp16_guard or (dtype == np.float32)
+    det_min = 1e-7 if use_f32_guard else 1e-14
+    inv_max = 1e7 if use_f32_guard else 1e14
     inv_det = np.where(
         np.abs(det) < det_min,
         np.copysign(inv_max, det),
@@ -226,7 +252,7 @@ def guided_filter_color_3x3(
     mag = uniform_filter(ag, size=ksize, mode="reflect")
     mab = uniform_filter(ab, size=ksize, mode="reflect")
     mbias = uniform_filter(bias, size=ksize, mode="reflect")
-    return mar * r + mag * g + mab * b + mbias
+    return np.asarray(mar * r + mag * g + mab * b + mbias, dtype=dtype)
 
 
 def reconstruct_420_to_444_guided(
@@ -236,21 +262,59 @@ def reconstruct_420_to_444_guided(
     radius: int = 2,
     eps: float = 1e-4,
     use_wgif: bool = True,
+    chroma_mode: str | None = None,
+    ycbcr_matrix: str = "BT709",
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    4:2:0 -> 4:4:4 亮度引导色度重建管线:
-    Stage 1: 3:1/1:3 垂直 + 水平左对齐色度定位上采样；
-    Stage 2: 以全分辨率锐利亮度 Y 引导 WGIF 滤波，消除 4:2:0 彩边锯齿与渗色。
+    4:2:0 -> 4:4:4 引导色度重建管线 (P-5 & V-5):
+    - 支持双通道 (Cb, Cr) 共享单次亮度统计量融合滤波，减少 33% 盒滤波开销；
+    - 当 chroma_mode == "guided_rgb" 时启用 3x3 彩色协方差引导滤波，消除等亮度红/蓝边缘渗色。
     """
     Y, cb_init, cr_init = unpack_yuv420_to_444_cosited(y_plane, cb_half, cr_half)
-    fn = weighted_guided_filter if use_wgif else guided_filter_gray
-    cb_rec = fn(Y, cb_init, radius=radius, eps=eps)
-    cr_rec = fn(Y, cr_init, radius=radius, eps=eps)
-    return Y, cb_rec, cr_rec
+    if chroma_mode == "guided_rgb":
+        rgb_guide = ycbcr_to_rgb(Y, cb_init, cr_init, matrix=ycbcr_matrix)
+        cb_rec = guided_filter_color_3x3(rgb_guide, cb_init, radius=radius, eps=max(eps, 1e-4))
+        cr_rec = guided_filter_color_3x3(rgb_guide, cr_init, radius=radius, eps=max(eps, 1e-4))
+        return Y, cb_rec, cr_rec
+
+    dtype = Y.dtype
+    ksize = 2 * radius + 1
+    eps_f = float(eps)
+    delta_f = 1e-6
+
+    # P-5: Cb 与 Cr 完全共享同一张引导图 Y 的均值、平方均值、局部方差与自适应权重分母
+    mean_I = uniform_filter(Y, size=ksize, mode="reflect")
+    mean_II = uniform_filter(Y * Y, size=ksize, mode="reflect")
+    var_I = np.maximum(0.0, mean_II - mean_I * mean_I)
+
+    if use_wgif:
+        norm_factor = float(np.mean(var_I, dtype=np.float64)) + delta_f
+        eps_eff = np.where(var_I < 1e-7, eps_f, (eps_f * norm_factor) / (var_I + delta_f))
+        inv_denom = 1.0 / np.maximum(var_I + eps_eff, 1e-12)
+    else:
+        inv_denom = 1.0 / np.maximum(0.0001, var_I + eps_f)
+
+    mean_cb = uniform_filter(cb_init, size=ksize, mode="reflect")
+    mean_cr = uniform_filter(cr_init, size=ksize, mode="reflect")
+    cov_cb = uniform_filter(Y * cb_init, size=ksize, mode="reflect") - mean_I * mean_cb
+    cov_cr = uniform_filter(Y * cr_init, size=ksize, mode="reflect") - mean_I * mean_cr
+
+    a_cb = cov_cb * inv_denom
+    b_cb = mean_cb - a_cb * mean_I
+    a_cr = cov_cr * inv_denom
+    b_cr = mean_cr - a_cr * mean_I
+
+    cb_rec = uniform_filter(a_cb, size=ksize, mode="reflect") * Y + uniform_filter(
+        b_cb, size=ksize, mode="reflect"
+    )
+    cr_rec = uniform_filter(a_cr, size=ksize, mode="reflect") * Y + uniform_filter(
+        b_cr, size=ksize, mode="reflect"
+    )
+    return Y, np.asarray(cb_rec, dtype=dtype), np.asarray(cr_rec, dtype=dtype)
 
 
 # =============================================================================
-# 2. 随机多半径去色带 + 频谱整形周期蓝噪声 TPDF 抖动量化
+# 2. 随机多半径去色带 (R-2 暗部保护锁死 + V-3 共享采样偏移 + P-5 一维平铺向量化) & 蓝噪声抖动
 # =============================================================================
 def single_radius_deband(
     img: np.ndarray,
@@ -277,53 +341,61 @@ def multi_radius_stochastic_deband(
     shadow_protect: bool = True,
 ) -> np.ndarray:
     """
-    影院级多半径对称四点随机去色带:
+    影院级多半径对称四点随机去色带 (R-2 & V-3 & P-5):
     - 对每层半径 (R_k, thr_k) 取对称 4 点均值，线性梯度期望严格无偏；
-    - shadow_protect=True 时，在极暗部 (I < 0.12) 自动按比例收窄阈值至最小 0.25x，
-      避免将人物暗部轮廓（如下颌线、暗衣褶皱）误当成色带抹平。
+    - V-3: 同一像素的 R/G/B 共享同一对空间对称采样坐标 (dx, dy)，彻底消除暗部暖色边缘单通道平滑伪彩斑；
+    - R-2: shadow_protect=True 时，逐通道独立在极暗部 (|I| < 0.12) 自动按比例收窄阈值至最低 0.25x，
+      保证天空/背景强力去色带的同时绝不抹平人物下颌线、黑衣褶皱等暗部微弱轮廓；
+    - P-5: 采用一维平铺线性索引 gather 向量化实现，支持 float32/float64 原生吞吐加速。
     """
-    out = np.asarray(img, dtype=np.float64).copy()
-    if out.ndim == 3:
-        return np.stack(
-            [
-                multi_radius_stochastic_deband(
-                    out[..., c], radii, thresholds, seed + c * 97, shadow_protect=shadow_protect
-                )
-                for c in range(out.shape[2])
-            ],
-            axis=-1,
-        )
+    src = _as_float(img)
+    dtype = src.dtype
+    is_2d = src.ndim == 2
+    cur = src.copy()
+    H, W = cur.shape[:2]
+    C = 1 if is_2d else cur.shape[2]
 
-    H, W = out.shape
     rng = np.random.default_rng(seed)
-    yy, xx = np.meshgrid(
-        np.arange(H, dtype=np.int32), np.arange(W, dtype=np.int32), indexing="ij"
-    )
+    yy = np.arange(H, dtype=np.int32)[:, None]
+    xx = np.arange(W, dtype=np.int32)[None, :]
+    max_dx_bound = np.minimum(xx, W - 1 - xx)
+    max_dy_bound = np.minimum(yy, H - 1 - yy)
+    base_idx = yy * W + xx
+    inv_shadow = float(1.0 / 0.12)
+
+    flat = cur.reshape(H * W) if is_2d else cur.reshape(H * W, C)
 
     for r, thr in zip(radii, thresholds):
-        cur = out
-        dx = rng.integers(1, max(r, 1) + 1, size=(H, W), dtype=np.int32)
-        dy = rng.integers(1, max(r, 1) + 1, size=(H, W), dtype=np.int32)
-        dx = np.minimum(dx, np.minimum(xx, W - 1 - xx))
-        dy = np.minimum(dy, np.minimum(yy, H - 1 - yy))
+        rmax = max(int(r), 1)
+        dx = rng.integers(1, rmax + 1, size=(H, W), dtype=np.int32)
+        dy = rng.integers(1, rmax + 1, size=(H, W), dtype=np.int32)
+        dx = np.minimum(dx, max_dx_bound)
+        dy_w = np.minimum(dy, max_dy_bound) * W
 
-        p1 = cur[yy + dy, xx + dx]
-        p2 = cur[yy - dy, xx - dx]
-        p3 = cur[yy - dy, xx + dx]
-        p4 = cur[yy + dy, xx - dx]
+        i1 = (base_idx + dy_w + dx).ravel()
+        i2 = (base_idx - dy_w - dx).ravel()
+        i3 = (base_idx - dy_w + dx).ravel()
+        i4 = (base_idx + dy_w - dx).ravel()
+
+        p1 = flat[i1]
+        p2 = flat[i2]
+        p3 = flat[i3]
+        p4 = flat[i4]
 
         avg = 0.25 * (p1 + p2 + p3 + p4)
         max_diff = np.maximum(
-            np.maximum(np.abs(cur - p1), np.abs(cur - p2)),
-            np.maximum(np.abs(cur - p3), np.abs(cur - p4)),
+            np.maximum(np.abs(flat - p1), np.abs(flat - p2)),
+            np.maximum(np.abs(flat - p3), np.abs(flat - p4)),
         )
+        thr_f = float(thr)
         if shadow_protect:
-            eff_thr = thr * np.clip(np.abs(cur) / 0.12, 0.25, 1.0)
+            eff_thr = thr_f * np.clip(np.abs(flat) * inv_shadow, 0.25, 1.0)
         else:
-            eff_thr = thr
-        ok = (np.abs(cur - avg) < eff_thr) & (max_diff < 1.5 * eff_thr)
-        out = np.where(ok, avg, cur)
-    return out
+            eff_thr = thr_f
+        ok = (np.abs(flat - avg) < eff_thr) & (max_diff < (1.5 * eff_thr))
+        flat = np.where(ok, avg, flat).astype(dtype, copy=False)
+
+    return flat.reshape((H, W)) if is_2d else flat.reshape((H, W, C))
 
 
 def generate_blue_noise_tile(
@@ -369,11 +441,14 @@ def apply_tpdf_blue_noise_dither(
     TPDF 蓝噪声抖动量化:
     d_tpdf = n1 - n2 in (-1, +1), E[d]=0, Var(d)=1/6，带帧间 Weyl 偏移与通道间互质错位。
     """
-    src = np.asarray(img, dtype=np.float64)
+    src = _as_float(img)
+    dtype = src.dtype
     if tile is None:
         tile = get_cached_blue_noise_tile(size=128, seed=2025)
-    S = tile.shape[0]
+    tile_f = tile.astype(dtype, copy=False)
+    S = tile_f.shape[0]
     L = float((1 << bit_depth) - 1)
+    inv_L = float(1.0 / L)
     H, W = src.shape[:2]
 
     ox1 = int((temporal_frame_idx * 37) % S)
@@ -388,57 +463,225 @@ def apply_tpdf_blue_noise_dither(
         out = np.empty_like(src)
         for c in range(src.shape[2]):
             c_shift = c * 19
-            nc1 = tile[(yy + oy1 + c_shift) % S, (xx + ox1 + c_shift) % S]
-            nc2 = tile[(yy + oy2 + c_shift) % S, (xx + ox2 + c_shift) % S]
-            out[..., c] = np.clip(np.rint(src[..., c] * L + (nc1 - nc2)), 0.0, L) / L
+            nc1 = tile_f[(yy + oy1 + c_shift) % S, (xx + ox1 + c_shift) % S]
+            nc2 = tile_f[(yy + oy2 + c_shift) % S, (xx + ox2 + c_shift) % S]
+            out[..., c] = np.clip(np.rint(src[..., c] * L + (nc1 - nc2)), 0.0, L) * inv_L
         return out
 
-    n1 = tile[(yy + oy1) % S, (xx + ox1) % S]
-    n2 = tile[(yy + oy2) % S, (xx + ox2) % S]
-    return np.clip(np.rint(src * L + (n1 - n2)), 0.0, L) / L
+    n1 = tile_f[(yy + oy1) % S, (xx + ox1) % S]
+    n2 = tile_f[(yy + oy2) % S, (xx + ox2) % S]
+    return np.asarray(np.clip(np.rint(src * L + (n1 - n2)), 0.0, L) * inv_L, dtype=dtype)
 
 
 # =============================================================================
-# 3. 高光硬裁切柔和膝点滚落 (Highlight Roll-off)
+# 2B. M-1: 抗混叠共址色度降采样 ([1, 2, 1]/4) 与 TV Range YCbCr 单次蓝噪声量化
 # =============================================================================
+def downsample_chroma_422_cosited(c_plane: np.ndarray) -> np.ndarray:
+    """ITU-R 标准水平对称共址抗混叠低通滤波 [1, 2, 1]/4 (4:4:4 -> 4:2:2)。"""
+    c = _as_float(c_plane)
+    H, W = c.shape
+    cw = (W + 1) // 2
+    even = np.minimum(np.arange(cw) * 2, W - 1)
+    left = np.maximum(even - 1, 0)
+    right = np.minimum(even + 1, W - 1)
+    return (0.25 * c[:, left] + 0.5 * c[:, even] + 0.25 * c[:, right]).astype(c.dtype, copy=False)
+
+
+def downsample_chroma_420_antialiased(
+    c_plane: np.ndarray, siting: str = "mpeg2"
+) -> np.ndarray:
+    """
+    ITU-R 标准二维抗混叠色度下采样 (4:4:4 -> 4:2:0):
+    - 水平方向统一采用 [1, 2, 1]/4 左共址抗混叠低通；
+    - 垂直方向:
+      * siting == "topleft" (ITU-R BT.2100 / HDR10 Type 2 左上共址): 偶行中心 [1, 2, 1]/4 滤波；
+      * siting == "mpeg2"   (Rec.709 / MPEG-2 Type 0 垂直半像素居中): [1, 3, 3, 1]/8 四抽头抗混叠滤波。
+    """
+    h_sub = downsample_chroma_422_cosited(c_plane)
+    H, _ = h_sub.shape
+    ch = (H + 1) // 2
+    r0 = np.minimum(np.arange(ch) * 2, H - 1)
+    if siting.lower() == "topleft":
+        up = np.maximum(r0 - 1, 0)
+        dn = np.minimum(r0 + 1, H - 1)
+        return (0.25 * h_sub[up, :] + 0.5 * h_sub[r0, :] + 0.25 * h_sub[dn, :]).astype(
+            h_sub.dtype, copy=False
+        )
+    rm1 = np.maximum(r0 - 1, 0)
+    r1 = np.minimum(r0 + 1, H - 1)
+    r2 = np.minimum(r0 + 2, H - 1)
+    return (
+        0.125 * h_sub[rm1, :]
+        + 0.375 * h_sub[r0, :]
+        + 0.375 * h_sub[r1, :]
+        + 0.125 * h_sub[r2, :]
+    ).astype(h_sub.dtype, copy=False)
+
+
+def quantize_rgb_to_tv_ycbcr_planes(
+    rgb_norm: np.ndarray,
+    *,
+    matrix: str = "BT709",
+    bit_depth: int = 10,
+    subsampling: str = "444",
+    chroma_siting: str = "mpeg2",
+    apply_dither: bool = True,
+    tile: np.ndarray | None = None,
+    temporal_frame_idx: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    M-1: 将浮点 RGB 直接转换为 TV Range YCbCr 平面并仅在最终目标码字上施加一次蓝噪声 TPDF 抖动，
+    彻底消除预抖动 10-bit RGB 经过 FFmpeg swscale 二次乘除截断造成的拍频摩尔纹。
+    返回 (<u2, <u2, <u2) 平面元组 (Y, Cb, Cr)，可直接喂给 FFmpeg yuv444p12le/yuv444p10le/yuv422p10le/yuv420p10le。
+    """
+    yuv = rgb_to_ycbcr(rgb_norm, matrix=matrix)
+    Y_f = yuv[..., 0]
+    Cb_f = yuv[..., 1]
+    Cr_f = yuv[..., 2]
+
+    if subsampling == "422":
+        Cb_f = downsample_chroma_422_cosited(Cb_f)
+        Cr_f = downsample_chroma_422_cosited(Cr_f)
+    elif subsampling == "420":
+        Cb_f = downsample_chroma_420_antialiased(Cb_f, siting=chroma_siting)
+        Cr_f = downsample_chroma_420_antialiased(Cr_f, siting=chroma_siting)
+
+    shift = bit_depth - 8
+    y_black = float(16 << shift)
+    y_span = float(219 << shift)
+    y_min = float(16 << shift)
+    y_max = float(235 << shift)
+
+    c_mid = float(128 << shift)
+    c_span = float(224 << shift)
+    c_min = float(16 << shift)
+    c_max = float(240 << shift)
+
+    y_code = y_black + y_span * Y_f
+    cb_code = c_mid + c_span * Cb_f
+    cr_code = c_mid + c_span * Cr_f
+
+    if apply_dither:
+        if tile is None:
+            tile = get_cached_blue_noise_tile(size=128, seed=2025)
+        tile_f = tile.astype(Y_f.dtype, copy=False)
+        S = tile_f.shape[0]
+        ox1 = int((temporal_frame_idx * 37) % S)
+        oy1 = int((temporal_frame_idx * 23) % S)
+        ox2 = (ox1 + S // 2) % S
+        oy2 = (oy1 + S // 2) % S
+
+        H, W = Y_f.shape
+        yy = np.arange(H, dtype=np.int32)[:, None]
+        xx = np.arange(W, dtype=np.int32)[None, :]
+        ny1 = tile_f[(yy + oy1) % S, (xx + ox1) % S]
+        ny2 = tile_f[(yy + oy2) % S, (xx + ox2) % S]
+        y_code = y_code + (ny1 - ny2)
+
+        ch, cw = Cb_f.shape
+        cyy = np.arange(ch, dtype=np.int32)[:, None]
+        cxx = np.arange(cw, dtype=np.int32)[None, :]
+        ncb1 = tile_f[(cyy + oy1 + 19) % S, (cxx + ox1 + 19) % S]
+        ncb2 = tile_f[(cyy + oy2 + 19) % S, (cxx + ox2 + 19) % S]
+        ncr1 = tile_f[(cyy + oy1 + 38) % S, (cxx + ox1 + 38) % S]
+        ncr2 = tile_f[(cyy + oy2 + 38) % S, (cxx + ox2 + 38) % S]
+        cb_code = cb_code + (ncb1 - ncb2)
+        cr_code = cr_code + (ncr1 - ncr2)
+
+    y_u16 = np.clip(np.rint(y_code), y_min, y_max).astype("<u2")
+    cb_u16 = np.clip(np.rint(cb_code), c_min, c_max).astype("<u2")
+    cr_u16 = np.clip(np.rint(cr_code), c_min, c_max).astype("<u2")
+    return y_u16, cb_u16, cr_u16
+
+
+# =============================================================================
+# 3. 高光硬裁切柔和膝点滚落与 V-5 未饱和通道梯度引导过曝高光重建
+# =============================================================================
+def reconstruct_clipped_highlights(
+    rgb: np.ndarray,
+    clip_thr: float = 0.985,
+    strength: float = 1.0,
+) -> np.ndarray:
+    """
+    V-5: 未饱和通道梯度引导过曝高光重建 (--highlight-reconstruct):
+    针对 AI 生成视频/图像中单通道或双通道先顶死 255 造成的高光平顶与品红/黄断层，
+    利用同位置未饱和通道的高频纹理细节平滑外推饱和通道的凸包高光，而三通道全白高光保持中性白不变。
+    """
+    arr = _as_float(rgb)
+    if strength <= 0.0 or arr.ndim != 3 or arr.shape[2] != 3:
+        return arr
+    knee = float(clip_thr) - 0.05
+    cmax = np.max(arr, axis=-1)
+    if not bool(np.any(cmax > knee)):
+        return arr
+
+    dtype = arr.dtype
+    cmin = np.min(arr, axis=-1)
+    # 仅在存在至少一个未完全饱和通道的区域重建，纯白镜面高光保持中性不变
+    partial_mask = (cmax > knee) & (cmin < float(clip_thr))
+    if not bool(np.any(partial_mask)):
+        return arr
+
+    low_r = uniform_filter(arr[..., 0], size=9, mode="reflect")
+    low_g = uniform_filter(arr[..., 1], size=9, mode="reflect")
+    low_b = uniform_filter(arr[..., 2], size=9, mode="reflect")
+    low = np.stack([low_r, low_g, low_b], axis=-1)
+    detail = arr - low
+
+    # 未饱和置信权重: 越远离 clip_thr 权重越高
+    unsat_w = np.clip((float(clip_thr) - arr) / 0.15, 0.0, 1.0)
+    w_sum = np.sum(unsat_w, axis=-1, keepdims=True)
+    ref_detail = np.sum(unsat_w * detail, axis=-1, keepdims=True) / np.maximum(w_sum, 1e-6)
+
+    sat_ramp = np.square(np.clip((arr - knee) / max(1.0 - knee, 1e-4), 0.0, 1.0))
+    # 用局部色彩比与未饱和高频正向细节恢复平顶凸度（上限温和控制在 +0.25 内供后续膝点柔化）
+    boost = np.clip(np.maximum(ref_detail, 0.0) * 1.35, 0.0, 0.25)
+    gate = (partial_mask & (w_sum[..., 0] > 0.05))[..., None]
+    reconstructed = arr + np.where(gate, sat_ramp * boost * float(strength), 0.0)
+    return np.asarray(reconstructed, dtype=dtype)
+
+
 def aces_roll_white_fwd(
     x: np.ndarray, new_wht: float = 0.918, width: float = 0.5
 ) -> np.ndarray:
     """ACES 二次 C1 白点滚落前向函数。"""
-    val = np.asarray(x, dtype=np.float64)
+    val = _as_float(x)
     x0 = -1.0
-    x1 = x0 + width
-    y0 = -new_wht
+    x1 = x0 + float(width)
+    y0 = -float(new_wht)
     y1 = x1
     m1 = x1 - x0
     a = y0 - y1 + m1
     b = 2.0 * (y1 - y0) - m1
     c = y0
-    t = (-val - x0) / (x1 - x0)
-    return np.where(
+    t = (-val - x0) * float(1.0 / (x1 - x0))
+    out = np.where(
         t < 0.0,
         -(t * b + c),
         np.where(t > 1.0, val, -((t * a + b) * t + c)),
     )
+    return np.asarray(out, dtype=val.dtype)
 
 
 def aces_roll_white_rev(
     y: np.ndarray, new_wht: float = 0.918, width: float = 0.5
 ) -> np.ndarray:
     """ACES 二次白点滚落 Citardauq 数值稳健解析逆解。"""
-    val = np.asarray(y, dtype=np.float64)
+    val = _as_float(y)
     x0 = -1.0
-    x1 = x0 + width
-    y0 = -new_wht
+    x1 = x0 + float(width)
+    y0 = -float(new_wht)
     y1 = x1
     m1 = x1 - x0
     a = y0 - y1 + m1
     b = 2.0 * (y1 - y0) - m1
     c = y0 + val
     discrim = np.sqrt(np.abs(b * b - 4.0 * a * c))
-    t = (2.0 * c) / np.where(np.abs(-discrim - b) > 1e-18, -discrim - b, -1e-18)
+    denom = np.where(np.abs(-discrim - b) > 1e-18, -discrim - b, -1e-18)
+    t = (2.0 * c) / denom
     quad_inv = -((t * (x1 - x0)) + x0)
-    return np.where(-val < y0, -x0, np.where(-val > y1, val, quad_inv))
+    out = np.where(-val < y0, -x0, np.where(-val > y1, val, quad_inv))
+    return np.asarray(out, dtype=val.dtype)
 
 
 def power_rational_rolloff(
@@ -453,13 +696,15 @@ def power_rational_rolloff(
     p_out: float = 1.0,
 ) -> np.ndarray:
     """幂次有理肩部滚落核。"""
-    i = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
-    i = np.power(i, p_in)
+    val = _as_float(x)
+    i = np.clip(val, 0.0, 1.0)
+    i = np.power(i, float(p_in))
     i = np.power(
-        np.maximum(0.0, (c1 + c2 * i) / np.maximum(1.0 + c3 * i, 1e-12)), p_rolloff
+        np.maximum(0.0, (float(c1) + float(c2) * i) / np.maximum(1.0 + float(c3) * i, 1e-12)),
+        float(p_rolloff),
     )
-    i = np.power(np.maximum(0.0, i * scale + offset), p_out)
-    return np.clip(i, 0.0, 1.0)
+    i = np.power(np.maximum(0.0, i * float(scale) + float(offset)), float(p_out))
+    return np.asarray(np.clip(i, 0.0, 1.0), dtype=val.dtype)
 
 
 def soft_clip_knee_rolloff(
@@ -473,23 +718,23 @@ def soft_clip_knee_rolloff(
     - x <= knee 线性直通；x > knee 按 knee + d*tanh((x-knee)/d) 平滑渐近至 ceiling。
     - preserve_hue_mix in [0, 1] 在逐通道自然去饱和与最大通道严格保色相间插值。
     """
-    rgb = np.asarray(rgb, dtype=np.float64)
-    d = max(ceiling - knee, 1e-6)
+    arr = _as_float(rgb)
+    k = float(knee)
+    d = float(max(ceiling - knee, 1e-6))
+    inv_d = float(1.0 / d)
 
     def _f(v: np.ndarray) -> np.ndarray:
-        return np.where(
-            v <= knee, v, knee + d * np.tanh(np.maximum(v - knee, 0.0) / d)
-        )
+        return np.where(v <= k, v, k + d * np.tanh(np.maximum(v - k, 0.0) * inv_d))
 
-    per_ch = _f(rgb)
+    per_ch = _f(arr)
     if preserve_hue_mix <= 0.0:
-        return per_ch
-    m = np.max(rgb, axis=-1, keepdims=True)
+        return np.asarray(per_ch, dtype=arr.dtype)
+    m = np.max(arr, axis=-1, keepdims=True)
     m_safe = np.where(m > 1e-12, m, 1.0)
     scale = np.where(m > 1e-12, _f(m) / m_safe, 1.0)
-    hue_preserved = rgb * scale
+    hue_preserved = arr * scale
     a = float(np.clip(preserve_hue_mix, 0.0, 1.0))
-    return (1.0 - a) * per_ch + a * hue_preserved
+    return np.asarray((1.0 - a) * per_ch + a * hue_preserved, dtype=arr.dtype)
 
 
 def soft_clip_knee_rolloff_inv_scalar(
@@ -498,14 +743,16 @@ def soft_clip_knee_rolloff_inv_scalar(
     ceiling: float = 1.0,
 ) -> np.ndarray:
     """soft_clip_knee_rolloff 标量精确逆变换 (arctanh)。"""
-    y = np.asarray(y, dtype=np.float64)
-    d = max(ceiling - knee, 1e-6)
-    u = np.clip((y - knee) / d, 0.0, 1.0 - 1e-7)
-    return np.where(y <= knee, y, knee + d * np.arctanh(u))
+    arr = _as_float(y)
+    k = float(knee)
+    d = float(max(ceiling - knee, 1e-6))
+    u = np.clip((arr - k) * float(1.0 / d), 0.0, 1.0 - 1e-7)
+    out = np.where(arr <= k, arr, k + d * np.arctanh(u))
+    return np.asarray(out, dtype=arr.dtype)
 
 
 # =============================================================================
-# 4. 专业封装与元数据字节级编码器 (MOV/MP4, MXF, DPX 2.0, OpenEXR)
+# 4. 专业封装与元数据字节级编码器 (MOV/MP4, MXF, DPX 2.0, OpenEXR, SMPTE ST 12-1)
 # =============================================================================
 CICP_PRESETS: Dict[str, Tuple[int, int, int]] = {
     "REC709": (1, 1, 1),
@@ -592,8 +839,14 @@ def build_qt_mdcv_atom(
 
 
 def build_qt_clli_atom(max_cll: int, max_fall: int) -> bytes:
-    """构造 Content Light Level Info `clli` Box (12B)。"""
-    return struct.pack(">I4sHH", 12, b"clli", int(max_cll), int(max_fall))
+    """构造 Content Light Level Info `clli` Box (12B, ISO/IEC 14496-12 / QuickTime 12B 标准变体)。"""
+    return struct.pack(
+        ">I4sHH",
+        12,
+        b"clli",
+        min(max(int(max_cll), 0), 65535),
+        min(max(int(max_fall), 0), 65535),
+    )
 
 
 def build_qt_pasp_atom(h_spacing: int = 1, v_spacing: int = 1) -> bytes:
@@ -604,7 +857,7 @@ def build_qt_pasp_atom(h_spacing: int = 1, v_spacing: int = 1) -> bytes:
 def encode_smpte_timecode_bcd(
     hours: int, minutes: int, seconds: int, frames: int, drop_frame: bool = False
 ) -> int:
-    """将 HH:MM:SS:FF 编码为 SMPTE ST 12M 32-bit BCD 整数。"""
+    """将 HH:MM:SS:FF (;FF) 编码为 SMPTE ST 12-1 32-bit BCD 整数（含 0x40 Drop-Frame 标志位）。"""
     bcd = lambda v: ((int(v) // 10) << 4) | (int(v) % 10)
     ff = bcd(frames) | (0x40 if drop_frame else 0x00)
     return (bcd(hours) << 24) | (bcd(minutes) << 16) | (bcd(seconds) << 8) | ff
@@ -678,17 +931,18 @@ def build_dpx2_header_bytes(
     width: int,
     height: int,
     bit_depth: int = 10,
-    transfer_code: int = 3,  # SMPTE ST 268: 1=PrintingDensity, 2=Linear, 3=Log, 6=Rec.709
-    colorimetric_code: int = 2,  # 2=User-defined / Wide Gamut, 6=Rec.709
+    transfer_code: int = 3,
+    colorimetric_code: int = 2,
     fps: float = 24.0,
     gamma: float = 2.4,
     timecode_hmsf: Tuple[int, int, int, int] = (1, 0, 0, 0),
+    drop_frame: bool = False,
     creator: str = "JIORU AI-to-DI",
 ) -> bytes:
     """构造严格符合 SMPTE ST 268 (DPX 2.0, Big-Endian `SDPX`) 的 2048 字节文件头。"""
     if bit_depth == 10:
         data_bytes = width * height * 4
-        packing = 1  # Filled to 32-bit Method A
+        packing = 1
     elif bit_depth == 16:
         data_bytes = width * height * 6
         packing = 0
@@ -709,7 +963,7 @@ def build_dpx2_header_bytes(
         ">BBBBHH",
         hdr,
         800,
-        50,  # RGB descriptor
+        50,
         transfer_code,
         colorimetric_code,
         bit_depth,
@@ -718,7 +972,7 @@ def build_dpx2_header_bytes(
     )
     struct.pack_into(">I", hdr, 808, 2048)
 
-    tc_bcd = encode_smpte_timecode_bcd(*timecode_hmsf)
+    tc_bcd = encode_smpte_timecode_bcd(*timecode_hmsf, drop_frame=drop_frame)
     struct.pack_into(">I", hdr, 1920, tc_bcd)
     struct.pack_into(">f", hdr, 1952, float(fps))
     struct.pack_into(">f", hdr, 1960, float(gamma))
@@ -739,10 +993,11 @@ def build_exr_metadata_dict(
     fps_num: int = 24,
     fps_den: int = 1,
     timecode_hmsf: Tuple[int, int, int, int] = (1, 0, 0, 0),
+    drop_frame: bool = False,
     is_aces_ap0: bool = True,
     compression: str = "ZIP",
 ) -> dict:
-    """构造 OpenEXR 属性字典（含 ACES SMPTE ST 2065-4 标志与 BCD 时间码）。"""
+    """构造 OpenEXR 属性字典（含 ACES SMPTE ST 2065-4 标志与 SMPTE ST 12-1 BCD 时间码）。"""
     return {
         "compression": compression,
         "lineOrder": "INCREASING_Y",
@@ -750,5 +1005,5 @@ def build_exr_metadata_dict(
         "adoptedNeutral": (float(primaries_8[6]), float(primaries_8[7])),
         "acesImageContainerFlag": 1 if is_aces_ap0 else 0,
         "framesPerSecond": (int(fps_num), int(fps_den)),
-        "timeCode": encode_smpte_timecode_bcd(*timecode_hmsf),
+        "timeCode": encode_smpte_timecode_bcd(*timecode_hmsf, drop_frame=drop_frame),
     }
