@@ -33,7 +33,7 @@ from .pipeline import (
     resolve_effective_preset,
 )
 from .presets import INPUT_PROFILES, SUPPORTED_CODECS, TARGET_PRESETS
-from .writers import load_cube_lut, write_cube_lut
+from .writers import is_prores_videotoolbox_available, load_cube_lut, write_cube_lut
 
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".mxf", ".avi"}
@@ -94,7 +94,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     ffprobe_ver = _get_cmd_first_line(["ffprobe", "-version"])
     metal_avail = mb.is_metal_available()
     metal_dev = mb.metal_device_name() if metal_avail else None
-    vt_prores = _check_ffmpeg_encoder("prores_videotoolbox")
+    vt_prores = is_prores_videotoolbox_available()
     x265_ok = _check_ffmpeg_encoder("libx265")
     prores_ks_ok = _check_ffmpeg_encoder("prores_ks")
 

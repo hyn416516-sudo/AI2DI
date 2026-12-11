@@ -10,15 +10,18 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import json
 import os
+import platform
+import shutil
 import struct
 import subprocess
 import threading
 from xml.sax.saxutils import escape as _xml_escape
 import zlib
 from pathlib import Path
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import finishing as fin
@@ -563,6 +566,54 @@ _CODEC_PLANAR_YUV_FMT = {
 }
 
 
+@lru_cache(maxsize=1)
+def is_prores_videotoolbox_available() -> bool:
+    """
+    真实探测当前 macOS 宿主机的 Apple VideoToolbox ProRes 硬件编码会话是否可用。
+    在无物理 Apple Media Engine 的 macOS 虚拟机（如 GitHub Actions Apple Paravirtual device）
+    或不支持硬件 ProRes 的机器上会返回 False，避免运行期出现 -12908 编码会话创建失败。
+    """
+    if platform.system() != "Darwin" or not shutil.which("ffmpeg"):
+        return False
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb48le",
+        "-s",
+        "64x64",
+        "-r",
+        "24",
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "prores_videotoolbox",
+        "-profile:v",
+        "4",
+        "-pix_fmt",
+        "p416le",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            input=bytes(64 * 64 * 6),
+            capture_output=True,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 class FFmpegMasterWriter:
     """
     专业 DI / HDR10 视频母版写入器:
@@ -595,7 +646,11 @@ class FFmpegMasterWriter:
         self.width = int(width)
         self.height = int(height)
         self.codec = codec
-        self.hw_encode = bool(hw_encode)
+        self.hw_encode = bool(
+            hw_encode
+            and codec in ("prores4444", "prores4444xq", "prores422hq")
+            and is_prores_videotoolbox_available()
+        )
         self.direct_yuv = bool(direct_yuv)
         self.chroma_siting = chroma_siting
         self.encoder_used = codec

@@ -16,7 +16,7 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 
@@ -43,6 +43,7 @@ from .presets import (
 from .writers import (
     FFmpegMasterWriter,
     inject_qt_video_sample_atoms,
+    is_prores_videotoolbox_available,
     write_aces_amf_xml,
     write_asc_cdl_xml,
     write_cube_lut,
@@ -1128,8 +1129,14 @@ def convert_ai_to_di(
     t_start = time.perf_counter()
 
     # M-1 & M-2: 软件编码器一律走 TV Range YCbCr 单次蓝噪声量化直通；
+    # 对不支持真实 VideoToolbox 会话的环境（如 macOS VM）自动平滑回退 prores_ks；
     # 对 HDR10 hevc10 使用临时平面文件先汇总精确全片实测 MaxCLL/MaxFALL 再启动 x265 SEI 编码
-    use_direct_yuv = (not is_seq) and (not cfg.hw_encode)
+    effective_hw_encode = bool(
+        cfg.hw_encode
+        and codec in ("prores4444", "prores4444xq", "prores422hq")
+        and is_prores_videotoolbox_available()
+    )
+    use_direct_yuv = (not is_seq) and (not effective_hw_encode)
     chroma_siting = (
         "topleft"
         if (codec == "hevc10" and preset.target_gamut == "REC2020")
@@ -1158,7 +1165,7 @@ def convert_ai_to_di(
             audio_source=input_path if (cfg.keep_audio and info.has_audio) else None,
             hdr_master_display_x265=hdr_master_x265,
             hdr_max_cll_x265=None,
-            hw_encode=cfg.hw_encode,
+            hw_encode=effective_hw_encode,
             direct_yuv=use_direct_yuv,
             chroma_siting=chroma_siting,
         )
@@ -1361,12 +1368,13 @@ def convert_ai_to_di(
                         progress_cb(frame_count, total_expected)
 
                 def _decode_sample_raw_rgb(
-                    kind: str, payload: object, slot: int, src_bits: int, is_full: bool, ymat: str
+                    kind: str, payload: Any, slot: int, src_bits: int, is_full: bool, ymat: str
                 ) -> np.ndarray:
                     if kind == "420":
-                        y_raw, cb_raw, cr_raw = (
-                            payload if payload is not None else gpu.get_shared_420_arrays(slot, src_bits)  # type: ignore[misc]
+                        planes: Tuple[np.ndarray, np.ndarray, np.ndarray] = (
+                            payload if payload is not None else gpu.get_shared_420_arrays(slot, src_bits)
                         )
+                        y_raw, cb_raw, cr_raw = planes
                         Yf, Cbh, Crh = fin.normalize_yuv_planes(
                             y_raw, cb_raw, cr_raw, bit_depth=src_bits, full_range=is_full
                         )
@@ -1639,7 +1647,7 @@ def convert_ai_to_di(
                     audio_source=input_path if (cfg.keep_audio and info.has_audio) else None,
                     hdr_master_display_x265=hdr_master_x265,
                     hdr_max_cll_x265=f"{cll_int},{fall_int}",
-                    hw_encode=cfg.hw_encode,
+                    hw_encode=effective_hw_encode,
                     direct_yuv=True,
                     chroma_siting=chroma_siting,
                 )

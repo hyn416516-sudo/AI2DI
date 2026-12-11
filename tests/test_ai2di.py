@@ -34,7 +34,7 @@ from jioru_ai2di import (
 from jioru_ai2di.inspect import inspect_media, probe_media
 from jioru_ai2di.pipeline import ColorTransformCore, PipelineConfig, convert_ai_to_di
 from jioru_ai2di.presets import INPUT_PROFILES, TARGET_PRESETS
-from jioru_ai2di.writers import load_cube_lut
+from jioru_ai2di.writers import is_prores_videotoolbox_available, load_cube_lut
 
 
 def _make_synthetic_ai_mp4(path: Path, width: int = 128, height: int = 96, frames: int = 5) -> None:
@@ -665,7 +665,8 @@ class TestMetalBackend(unittest.TestCase):
             )
             self.assertTrue(out_mov.exists())
             self.assertTrue(p_m["pipeline"]["compute_backend"].startswith("metal"))
-            self.assertEqual(p_m["pipeline"]["video_encoder"], "prores_videotoolbox")
+            expected_enc = "prores_videotoolbox" if is_prores_videotoolbox_available() else "prores_ks"
+            self.assertEqual(p_m["pipeline"]["video_encoder"], expected_enc)
             pr = probe_media(out_mov)
             self.assertEqual(pr.codec_name, "prores")
             self.assertEqual(pr.bit_depth, 12)

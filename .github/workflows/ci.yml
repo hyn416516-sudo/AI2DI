@@ -64,7 +64,7 @@ jobs:
 
       - name: Cache Homebrew FFmpeg downloads (macOS)
         if: runner.os == 'macOS'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/Library/Caches/Homebrew
