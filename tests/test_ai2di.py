@@ -1146,6 +1146,7 @@ class TestScientificAndRegressionLocks(unittest.TestCase):
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", "24", "-i", "pipe:0",
                 "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p",
+                "-x264-params", "colorprim=bt709:transfer=iec61966-2-1:colormatrix=smpte170m",
                 "-color_range", "tv", "-colorspace", "smpte170m",
                 "-color_primaries", "bt709", "-color_trc", "iec61966-2-1",
                 str(veo_mp4),
