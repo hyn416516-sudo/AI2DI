@@ -47,13 +47,14 @@ description: Use when checking environment readiness, inspecting, or converting/
      -o <output_dir> --preset <preset> --codec <codec> --backend auto --hw-encode \
      --skip-existing --json
    ```
+   - **严禁对 MP4/MOV 视频传 `--input-profile srgb`**（即使容器标记 `iec61966-2-1` 也必须保持默认 `--input-profile rec709` 即 ITU-R BT.709 `y/4.5` 场景线性趾部，防止达芬奇波形暗部黑切成横线；`srgb` 仅用于 PNG/WebP/TIFF 静帧）；
    - 体检提示闪烁明显时追加 `--deflicker`；
-   - 默认色域压缩已为 **ACES 2.1 JMh 感知等色相压缩 (`aces21`)**，无需额外指定；
+   - 默认色域压缩已为 **ACES 2.1 JMh 感知等色相压缩 (`aces21`)**，默认附带 **65³ 高精度 `.cube` 监看还原 LUT**，无需额外指定；
    - 快速试样可追加 `--max-frames 24`；
    - 如需内建帮助，可调用 `guide <quickstart|workflows|davinci|presets|hdr|metal> --json`。
 
 5. **汇报结果**：
-   向用户清晰汇报 `pipeline`（计算后端、编码器、耗时、实时 fps）、`verification`（18% 中灰编码与往返误差、帧往返 MAE、色带指数前后对比、HDR MaxCLL/MaxFALL）及产物路径（主母版、`.cube` 还原 LUT、`.cdl`、`.amf`、`_passport.json`）。
+   向用户清晰汇报 `pipeline`（计算后端、编码器、耗时、实时 fps）、`verification`（18% 中灰编码与往返误差、帧往返 MAE、色带指数前后对比、HDR MaxCLL/MaxFALL）及产物路径（主母版、65³ `.cube` 还原 LUT、`.cdl`、`.amf`、`_passport.json`）。
 
 ## 安全约束
 

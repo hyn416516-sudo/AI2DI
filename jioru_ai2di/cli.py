@@ -879,7 +879,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 def _add_convert_option_groups(p: argparse.ArgumentParser) -> None:
     """为 convert 与 batch 挂载语义清晰的 6 大参数分组。"""
     g_color = p.add_argument_group("1. 输入与目标色彩空间")
-    g_color.add_argument("--input-profile", default="rec709", choices=list(INPUT_PROFILES.keys()), help="输入信号配置（默认 rec709；PNG/WebP 静帧建议 srgb）")
+    g_color.add_argument("--input-profile", default="rec709", choices=list(INPUT_PROFILES.keys()), help="输入信号配置（AI 视频 MP4/MOV 必须保持默认 rec709 防暗部黑切；仅 PNG/WebP 静帧选 srgb）")
     g_color.add_argument("--preset", default="arri-logc4", choices=list(TARGET_PRESETS.keys()), help="目标 DI/HDR/印刷预设（23 套可选，默认 arri-logc4；通用调色推荐 dwg-di）")
     g_color.add_argument("--target-gamut", default=None, choices=sorted(cs.COLOR_SPACES.keys()), help="自由覆盖目标色域（25 种公开标准色域，含 APPLE_WIDE_GAMUT）")
     g_color.add_argument("--target-transfer", default=None, choices=sorted(tf.TRANSFER_REGISTRY.keys()), help="自由覆盖目标传递曲线（33 种正逆曲线）")
@@ -916,7 +916,7 @@ def _add_convert_option_groups(p: argparse.ArgumentParser) -> None:
 
     g_sc = p.add_argument_group("5. 配套交付件 (Sidecars) 与质检")
     g_sc.add_argument("--no-lut", action="store_true", help="不生成监看还原 .cube 3D LUT")
-    g_sc.add_argument("--lut-size", type=int, default=33, help=".cube 3D LUT 网格尺寸（默认 33）")
+    g_sc.add_argument("--lut-size", type=int, default=65, help=".cube 3D LUT 网格尺寸（默认 65，工业级相机 Log 暗部高精度标准；可选 33）")
     g_sc.add_argument("--no-cdl", action="store_true", help="不生成 ASC CDL XML")
     g_sc.add_argument("--auto-cdl", action="store_true", help="基于 JzAzBz 恒定亮度空间自动测算底偏与中灰曝光写入 .cdl Sidecar（不改动母版像素）")
     g_sc.add_argument("--emit-amf", action="store_true", help="强制生成 ACES 2.1 AMF (.amf) 元数据文件")
@@ -1075,7 +1075,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lut.add_argument("--src-max-nits", type=float, default=None)
     p_lut.add_argument("--gamut-compress", default=None, choices=["aces21", "aces13", "rational", "none"])
     p_lut.add_argument("--cat", default="BRADFORD", choices=["BRADFORD", "BRADFORD_NONLINEAR", "CAT02", "CAT16", "VON_KRIES", "SHARP", "CMCCAT2000", "BIANCO2010", "XYZ_SCALING"])
-    p_lut.add_argument("--size", type=int, default=33)
+    p_lut.add_argument("--size", type=int, default=65, help=".cube 3D LUT 网格尺寸（默认 65，工业级相机 Log 暗部高精度标准；可选 33）")
     p_lut.add_argument("-o", "--out", required=True, help="输出 .cube 文件路径")
     p_lut.add_argument("--json", action="store_true")
     p_lut.set_defaults(func=_cmd_lut)

@@ -900,7 +900,7 @@ def write_cube_lut(
     transform_fn: Callable[[np.ndarray], np.ndarray],
     *,
     title: str = "JIORU AI-to-DI Viewing Restore LUT",
-    size: int = 33,
+    size: int = 65,
     domain_min: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     domain_max: Tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> np.ndarray:

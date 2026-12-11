@@ -1612,9 +1612,11 @@ inline float cam16_pa_inv(float y) {
 }
 
 inline float smooth_focal_m_lim_s(float J, float j_cusp, float m_cusp) {
+    const float INV_MG = 0.879464142f;
     float j_pos = max(J, 0.0f);
-    float lower_env = m_cusp * clamp(j_pos / max(j_cusp, 1e-3f), 0.0f, 1.0f);
-    float upper_env = m_cusp * clamp((100.0f - j_pos) / max(100.0f - j_cusp, 1e-3f), 0.0f, 1.0f);
+    float j_ratio = clamp(j_pos / max(j_cusp, 1e-3f), 0.0f, 1.0f);
+    float lower_env = m_cusp * pow(j_ratio, INV_MG);
+    float upper_env = m_cusp * clamp((112.0f - j_pos) / max(112.0f - j_cusp, 1e-3f), 0.0f, 1.0f);
     float k_smooth = 0.06f * m_cusp;
     float diff = lower_env - upper_env;
     float smin_env = 0.5f * (lower_env + upper_env - sqrt(diff * diff + k_smooth * k_smooth) + k_smooth);

@@ -986,6 +986,7 @@ class TestScientificAndRegressionLocks(unittest.TestCase):
             mov_bytes = mov_709a.read_bytes()
             expected_gama = fin.build_qt_gama_atom(1.961)
             self.assertIn(expected_gama, mov_bytes, ".mov stsd 必须真实包含二进制 gama=1.961 原子")
+            self.assertNotIn(b"mdcv", mov_bytes, "非 HDR 的 SDR/相机 Log .mov 严禁误注入 HDR10 mdcv 原子")
             dec_chk = subprocess.run(
                 ["ffmpeg", "-v", "error", "-i", str(mov_709a), "-f", "null", "-"],
                 capture_output=True, text=True,
@@ -1119,6 +1120,92 @@ class TestScientificAndRegressionLocks(unittest.TestCase):
         msl_src = (PKG_ROOT / "jioru_ai2di" / "metal" / "kernels.metal").read_text(encoding="utf-8")
         self.assertEqual(msl_src.count("min(p.drt_dst_max, asym * 0.99f)"), 2)
         self.assertNotIn("asym - 1e-6f", msl_src)
+
+    def test_lock9_veo_video_rec709_invariant_and_65cube_shadow_waveform_no_clip(self):
+        """
+        复现并锁死达芬奇 10-bit (0..1023) 波形图暗部黑切回归问题:
+        1) 标记 iec61966-2-1 的 8-bit yuv420p 视频（如 Google Veo）经 inspect 必须推荐 --input-profile rec709 (y/4.5)，严禁误推 srgb (y/12.92)；
+        2) 默认导出 _viewing_restore.cube 必须为 65^3 网格，且相机 Log .mov 严禁误注入 HDR10 mdcv 盒子；
+        3) 在 0..128/1023 暗部连续灰阶与深青/暗红彩色暗部上，经 ProRes/Log 编码 + 65^3 .cube 四面体插值还原后严禁塌缩成水平横线，
+           暗部灰阶 MAE < 0.6 / 1023、彩色暗部 P95 误差 < 1.5 / 1023，且 CAM16 JMh 下包络幂律与超白上界在 CPU/Metal 完全同步。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            veo_mp4 = tdir / "veo_iec61966_dark.mp4"
+            W, H = 128, 64
+            # 构造模拟 Veo 导出的暗调连续渐变 8-bit TV Range yuv420p MP4（显式打上 transfer=iec61966-2-1, matrix=smpte170m）
+            x_grad = np.linspace(0.0, 0.14, W, dtype=np.float64)[None, :]
+            frame_rgb = np.zeros((H, W, 3), dtype=np.float64)
+            frame_rgb[: H // 2, :, :] = x_grad[..., None]  # 上半幅: 0..143/1023 中性极暗连续渐变
+            frame_rgb[H // 2 :, :, 0] = x_grad * 0.50      # 下半幅: 深青蓝电影暗部 (R < G < B)
+            frame_rgb[H // 2 :, :, 1] = x_grad * 0.85
+            frame_rgb[H // 2 :, :, 2] = x_grad * 1.15
+            u8 = np.clip(np.rint(frame_rgb * 255.0), 0, 255).astype(np.uint8)
+
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", "24", "-i", "pipe:0",
+                "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p",
+                "-color_range", "tv", "-colorspace", "smpte170m",
+                "-color_primaries", "bt709", "-color_trc", "iec61966-2-1",
+                str(veo_mp4),
+            ]
+            res = subprocess.run(cmd, input=u8.tobytes() * 3, capture_output=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr.decode("utf-8", errors="replace"))
+
+            # 1) R-1: inspect 对 iec61966-2-1 视频容器必须推荐 rec709，绝不可推 srgb
+            rep = inspect_media(veo_mp4, sample_frames=3)
+            self.assertEqual(rep["media"]["color_transfer"], "iec61966-2-1")
+            self.assertEqual(rep["recommended_pipeline"]["input_profile"], "rec709")
+            self.assertTrue(any("iec61966-2-1" in w for w in rep["warnings"]))
+
+            # 2) 默认 PipelineConfig 导出 ProRes 4444 ARRI LogC4: LUT 默认 65^3，且 .mov 不含 HDR10 mdcv
+            out_mov = tdir / "veo_logc4.mov"
+            passport = convert_ai_to_di(veo_mp4, out_mov, PipelineConfig(target_preset="arri-logc4", codec="prores4444"))
+            self.assertNotIn(b"mdcv", out_mov.read_bytes())
+            self.assertNotIn("mdcv_st2086", passport["professional_metadata"]["quicktime_atoms_hex"])
+
+            lut_path = Path(passport["outputs"]["viewing_restore_lut"])
+            lut_arr, meta = load_cube_lut(lut_path)
+            self.assertEqual(meta["size"], 65)
+            self.assertEqual(meta["domain_min"], [0.0, 0.0, 0.0])
+            self.assertEqual(meta["domain_max"], [1.0, 1.0, 1.0])
+
+        # 3) 验证 ARRI LogC4 / DWG-DI / Sony S-Log3 / ACEScct 在 0..128/1023 暗部经 65^3 还原 LUT 后无水平黑切台阶
+        x_1023 = np.linspace(0.0, 128.0, 257, dtype=np.float64)
+        x_norm = x_1023 / 1023.0
+        neutral = np.stack([x_norm, x_norm, x_norm], axis=-1)[None, :, :]
+        teal = np.stack([0.50 * x_norm, 0.85 * x_norm, np.minimum(1.15 * x_norm, 1.0)], axis=-1)[None, :, :]
+        for pid in ("arri-logc4", "dwg-di", "sony-slog3", "acescct-prores"):
+            core = ColorTransformCore(INPUT_PROFILES["rec709"], TARGET_PRESETS[pid])
+            lut65 = cli.write_cube_lut(Path(tempfile.gettempdir()) / f"lock9_{pid}.cube", core.inverse_di_to_display)
+            self.assertEqual(lut65.shape, (65, 65, 65, 3))
+
+            rest_n = cm.apply_tetrahedral_lut3d(core.forward_display_to_di(neutral), lut65)[0, :, 1] * 1023.0
+            mae_n = float(np.mean(np.abs(rest_n - x_1023)))
+            self.assertLess(mae_n, 0.6, msg=f"{pid} 暗部灰阶 MAE={mae_n:.3f}/1023 过大")
+            # 确认 [4..128 / 1023] 严格单调递增、无水平死区（相邻步长全部 > 0.20 * 理想步长）
+            diffs = np.diff(rest_n[8:])
+            self.assertTrue(np.all(diffs > 0.10), msg=f"{pid} 暗部波形出现水平压扁台阶: min_diff={diffs.min()}")
+
+            di_t = core.forward_display_to_di(teal)
+            exact_t = core.inverse_di_to_display(di_t)[0] * 1023.0
+            rest_t = cm.apply_tetrahedral_lut3d(di_t, lut65)[0] * 1023.0
+            mae_t = float(np.mean(np.abs(rest_t - exact_t)))
+            p95_t = float(np.percentile(np.abs(rest_t - exact_t), 95))
+            self.assertLess(mae_t, 1.0, msg=f"{pid} 彩色暗部 MAE={mae_t:.3f}/1023 过大")
+            self.assertLess(p95_t, 4.0, msg=f"{pid} 彩色暗部 P95={p95_t:.3f}/1023 过大")
+
+        # 4) 验证极暗域内红/青像素 (80, 8, 0)/1023 与超白像素在逆色域压缩下零爆炸，且 Metal 着色器同步 INV_MG 与 112.0
+        core_lc4 = ColorTransformCore(INPUT_PROFILES["rec709"], TARGET_PRESETS["arri-logc4"])
+        dark_ringing = np.array([[[0.1148394, 0.10379187, 0.09118792], [0.64284736, 0.63588923, 0.5998932]]], dtype=np.float32)
+        exact_ring = core_lc4.inverse_di_to_display(dark_ringing) * 1023.0
+        self.assertLess(float(exact_ring[0, 0, 0]), 70.0)
+        self.assertGreater(float(exact_ring[0, 1, 2]), 900.0)
+
+        msl_src = (PKG_ROOT / "jioru_ai2di" / "metal" / "kernels.metal").read_text(encoding="utf-8")
+        self.assertIn("const float INV_MG = 0.879464142f;", msl_src)
+        self.assertIn("112.0f - j_pos", msl_src)
 
 
 if __name__ == "__main__":

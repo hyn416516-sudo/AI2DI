@@ -573,12 +573,20 @@ def inspect_media(path: str | Path, sample_frames: int = 8) -> dict:
     if temporal_luma_flicker > 0.004:
         warnings.append("检测到帧间亮度微闪烁，建议开启光流时域 NLM 去闪烁 (--deflicker)。")
 
+    if not info.is_image and info.color_transfer == "iec61966-2-1":
+        warnings.append(
+            "视频容器标记 transfer=iec61966-2-1（常见于 Veo 等 Web/AI 平台导出），"
+            "推荐保持 --input-profile rec709（ITU-R BT.709 线性趾部 y/4.5）对齐达芬奇默认解释，避免 sRGB (y/12.92) 黑切暗部。"
+        )
+
     if info.is_image:
         rec_input = "acescg" if Path(info.path).suffix.lower() == ".exr" else "srgb"
+    elif info.color_transfer == "smpte2084":
+        rec_input = "hdr10-pq"
+    elif info.color_transfer == "arib-std-b67":
+        rec_input = "bt2020-hlg"
     elif info.color_primaries in ("smpte432", "display_p3"):
         rec_input = "p3-d65"
-    elif info.color_transfer == "iec61966-2-1":
-        rec_input = "srgb"
     else:
         rec_input = "rec709"
 

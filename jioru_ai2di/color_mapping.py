@@ -333,11 +333,14 @@ def _compute_smooth_focal_m_lim(
 ) -> np.ndarray:
     """
     计算给定 (J, h) 处的 C^infinity 光滑焦点色域允许色度包络 M_lim(J, h):
-    以光滑双曲最小包络 smin 替代折角分段 min(lower, upper)，消除尖点处 C0 折痕。
+    - 下半区严格遵循 CAM16/Hellwig 幂律边界 (J / J_cusp)^(1 / gamma)，杜绝暗部域内颜色被误判超色域；
+    - 上半区预留 J_apex = 112.0 超白裕量，防止 4:2:0 超白高光在逆压缩时触发包络坍缩；
+    - 以光滑双曲最小包络 smin 替代折角分段 min(lower, upper)，消除尖点处 C0 折痕。
     """
     j_pos = np.maximum(J, 0.0)
-    lower_env = m_cusp * np.clip(j_pos / np.maximum(j_cusp, 1e-3), 0.0, 1.0)
-    upper_env = m_cusp * np.clip((100.0 - j_pos) / np.maximum(100.0 - j_cusp, 1e-3), 0.0, 1.0)
+    j_ratio = np.clip(j_pos / np.maximum(j_cusp, 1e-3), 0.0, 1.0)
+    lower_env = m_cusp * np.power(j_ratio, float(1.0 / _ACES2_MODEL_GAMMA))
+    upper_env = m_cusp * np.clip((112.0 - j_pos) / np.maximum(112.0 - j_cusp, 1e-3), 0.0, 1.0)
     k_smooth = 0.06 * m_cusp
     diff = lower_env - upper_env
     smin_env = 0.5 * (lower_env + upper_env - np.sqrt(diff * diff + k_smooth * k_smooth) + k_smooth)

@@ -25,8 +25,8 @@
 
 `jioru-ai2di` 站在调色台前面半步，充当 **AI 素材工业入库清洗闸机（AI Ingest / Pre-DI Sanitizer）**：
 - **纯数学确定性 & 100% 本地离线**：不做任何扩散重绘或 AI 脑补，绝不改变画面构图与细节真实性，零云端上传、零调用费用；
-- **暗部轮廓刚性保护**：默认 `--input-profile rec709` 严格采用带线性趾部的 ITU-R BT.709 Scene OETF（`y < 0.081` 走 `y / 4.5`），且去色带与 `--deflicker` 均内置 `I < 0.12` 暗部自适应门限收窄（最低 `0.25×`），强力消除天空断层的同时绝不抹平人物下颌线与深色衣褶；
-- **严格可逆锚定**：所有转换围绕 18% 中灰精确锚定，自动生成配套 33³ `.cube` 监看还原 LUT、ASC CDL（支持 `--auto-cdl`）、ACES 2.1 AMF 与 JSON 质检护照；
+- **暗部轮廓刚性保护**：默认 `--input-profile rec709` 严格采用带线性趾部的 ITU-R BT.709 Scene OETF（`y < 0.081` 走 `y / 4.5`），视频容器即使被 Veo 等平台标记为 `iec61966-2-1` 也强制推荐 `rec709` 防暗部黑切；且去色带与 `--deflicker` 均内置 `I < 0.12` 暗部自适应门限收窄（最低 `0.25×`），强力消除天空断层的同时绝不抹平人物下颌线与深色衣褶；
+- **严格可逆锚定**：所有转换围绕 18% 中灰精确锚定，自动生成工业标准 **65³ `.cube` 监看还原 LUT**（消除 33³ 网格在相机 Log 黑位趾部处的折线黑切）、ASC CDL（支持 `--auto-cdl`）、ACES 2.1 AMF 与 JSON 质检护照；
 - **Apple Silicon 极速加速**：全部 25 色域 × 33 传递曲线、WGIF / `guided_rgb`、去色带、三层金字塔光流 NLM、CBM3D、高光重建及片上 `MaxCLL`/`MaxFALL` 归约均原生运行在 `float32` Metal GPU 管线上，提供 100×~120× 纯计算加速，配合 VideoToolbox 硬件 ProRes，240 帧全功能端到端仅需约 3 秒。
 
 ---
@@ -79,8 +79,8 @@ jioru-ai2di doctor
 
 #### 第 1 组：输入与目标色彩空间
 - `--input-profile`（默认 `rec709`）：声明源素材色彩编码。
-  - 普通 AI 导出的 MP4/MOV 视频选 **`rec709`**（ITU-R BT.709 Scene OETF，带暗部线性趾部 `y < 0.081 -> y / 4.5`，防止暗部被压死）；
-  - AI 导出的 8/16-bit PNG / TIFF / WebP / JPG 静帧选 **`srgb`**（16-bit PNG/TIFF 与 `.exr`/`.dpx` 自动走高精度 16-bit/浮点读取）；
+  - 所有 AI 导出的 MP4/MOV 视频（包括被 Veo 等平台打上 `iec61966-2-1` 标签的 8-bit `tv` 视频）一律保持默认 **`rec709`**（ITU-R BT.709 Scene OETF，带暗部线性趾部 `y < 0.081 -> y / 4.5`，严格对齐达芬奇默认解释，严禁用 `srgb` `y / 12.92` 压死暗部）；
+  - 仅 AI 导出的 8/16-bit PNG / TIFF / WebP / JPG 静帧选 **`srgb`**（16-bit PNG/TIFF 与 `.exr`/`.dpx` 自动走高精度 16-bit/浮点读取）；
   - 若明确是纯 Gamma 2.4 / BT.1886 监视器输出选 `gamma24`；
   - 若反向把实拍 Log 或 HDR10 下变换成 SDR，可选 `dwg-di`、`arri-logc4`、`sony-slog3`、`apple-log2`、`hdr10-pq`、`bt2020-hlg`、`acescg` 等（相机 Log / HDR 输入完整保留超白 `>1.0` 与负线性趾部 `<0.0` 无损往返）。
 - `--preset`（默认 `arri-logc4`）：选择 23 套内置目标预设之一（通用调色推荐 `dwg-di`，详见第 4 章）。
@@ -114,14 +114,14 @@ jioru-ai2di doctor
 - `--codec`（默认跟随预设）：支持 12 种封装：
   - 视频母版：`prores4444` (12-bit 4:4:4)、`prores4444xq` (12-bit 4:4:4 XQ)、`prores422hq` (10-bit 4:2:2)、`dnxhr-444` (10-bit 4:4:4)、`dnxhr-hqx` (10-bit 4:2:2)、`hevc10` (10-bit HDR10 MP4)、`ffv1-12bit` (12-bit 无损 MKV)；
   - 图像序列：`exr16f` (16-bit Half-Float ZIP OpenEXR)、`dpx10` / `dpx16` (SMPTE ST 268 DPX 2.0)、`tiff16` / `png16` (16-bit 无损 RGB48)；
-  - 4:4:4 编码直出 TV Range YCbCr 单次蓝噪声抖动码字（消除二次量化拍频）；4:2:2/4:2:0 采用 ITU-R `[1, 2, 1]/4` 抗混叠共址滤波（HDR10 `hevc10` 自动对齐 `topleft` 色度定位并注入 `x265` 实测 `max-cll` SEI）；`.mov`/`.mp4` 封装收尾自动注入二进制 `gama`（`rec709-a` 写 `1.961`）、ST 2086 `mdcv` 与实测动态 `clli` 盒子。
+  - 4:4:4 编码直出 TV Range YCbCr 单次蓝噪声抖动码字（消除二次量化拍频）；4:2:2/4:2:0 采用 ITU-R `[1, 2, 1]/4` 抗混叠共址滤波（HDR10 `hevc10` 自动对齐 `topleft` 色度定位并注入 `x265` 实测 `max-cll` SEI）；`.mov`/`.mp4` 封装收尾按需精确注入二进制 `gama`（`rec709-a` 写 `1.961`），并仅对 HDR (`hdr_pq`/`hdr_hlg`) 母版注入 ST 2086 `mdcv` 与实测动态 `clli` 盒子（严禁污染相机 Log 或 SDR `.mov`）。
 - `--backend`（默认 `auto`）：`auto` | `metal` | `cpu`（Apple Silicon 自动预编译缓存 `.metallib` 并复用 `MetalContextPool`）。
 - `--hw-encode`：启用 Apple VideoToolbox 硬件 ProRes 媒体引擎（`prores_videotoolbox`，支持 `prores422hq` / `prores4444` / `prores4444xq`）。
 - `--full-range` / `--video-range`：强制覆写输入 YUV 电平范围（默认自动探测）。
 - `--timecode`（默认 `01:00:00:00`）/ `--no-audio`：SMPTE 起始时间码与源音频透传控制；在 `29.97` / `59.94` fps 下传入 `;` 分隔符（如 `01:00:00;00`）自动启用 SMPTE ST 12-1 丢帧时间码跳帧与 DPX/EXR `drop_frame` 标志。
 
 #### 第 5 组：配套交付件 (Sidecars) 与质检
-- 自动生成：**`*_viewing_restore.cube`**（33³ 监看还原 LUT）、**`*.cdl`**（ASC CDL v1.2 XML）、**`*_passport.json`**（含元数据、往返 MAE、色带指数前后对比与片上实测 HDR MaxCLL/MaxFALL）；
+- 自动生成：**`*_viewing_restore.cube`**（65³ 高精度监看还原 LUT）、**`*.cdl`**（ASC CDL v1.2 XML）、**`*_passport.json`**（含元数据、往返 MAE、色带指数前后对比与片上实测 HDR MaxCLL/MaxFALL）；
 - `--auto-cdl`：基于 `JzAzBz` 恒定亮度空间自动测算源素材黑位底偏与中灰曝光偏移写入 `.cdl` Sidecar（不改动母版像素）；
 - 对 ACES 类别预设或 `--tone-map aces21` 时自动生成 **`*.amf`**（ACES 2.1 AMF v2.0 XML），也可用 `--emit-amf` / `--no-amf` 强制开关；`.cdl` 与 `.amf` 自动对文件名/镜头名执行 XML 实体转义（支持含 `&` 等特殊字符路径）。
 

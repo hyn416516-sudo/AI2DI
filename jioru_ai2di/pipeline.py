@@ -84,7 +84,7 @@ class PipelineConfig:
     timecode: str = "01:00:00:00"          # 支持 HH:MM:SS:FF 与 SMPTE ST 12-1 丢帧 HH:MM:SS;FF
     keep_audio: bool = True
     emit_lut: bool = True
-    lut_size: int = 33
+    lut_size: int = 65
     emit_cdl: bool = True
     auto_cdl: bool = False                 # C-8: 基于 JzAzBz 自动测算初始黑位/曝光写入 .cdl
     emit_amf: Optional[bool] = None        # None=ACES 预设或 --tone-map aces21 自动输出 .amf
@@ -473,6 +473,8 @@ class ColorTransformCore:
         lin_dst = self._decode_target(rgb_di)
 
         if self.direction_mode == "sdr_to_scene":
+            # sdr_to_scene 的有效正向场景线性恒 >= 0；对 .cube 网格中低于相机 Log 黑位的负线性节点或 DCT 振铃做非负保护，防止负值进入逆色域矩阵/CAM16 产生伪色度抬黑
+            lin_dst = np.maximum(lin_dst, 0.0)
             lin_dst = self._apply_gc(lin_dst, invert=True)
             if self.tone_map == "aces21":
                 pre_dst = cm.aces21_jmh_tonescale_and_compress_inverse(
@@ -1668,18 +1670,23 @@ def convert_ai_to_di(
             except OSError:
                 pass
 
-    # M-2: 将二进制 gama / SMPTE ST 2086 mdcv / 实测动态 clli 原子直接注入 .mov / .mp4 视频样本描述表 (stsd)
-    mdcv_atom_bytes = fin.build_qt_mdcv_atom(
-        mdef.rx,
-        mdef.ry,
-        mdef.gx,
-        mdef.gy,
-        mdef.bx,
-        mdef.by,
-        mdef.wx,
-        mdef.wy,
-        max_nits=transform.peak_nits,
-        min_nits=0.005,
+    # M-2: 将二进制 gama 与（仅限 HDR 母版的）SMPTE ST 2086 mdcv / 实测动态 clli 原子直接注入 .mov / .mp4 视频样本描述表 (stsd)
+    is_hdr_master = preset.encoding_kind in ("hdr_pq", "hdr_hlg")
+    mdcv_atom_bytes = (
+        fin.build_qt_mdcv_atom(
+            mdef.rx,
+            mdef.ry,
+            mdef.gx,
+            mdef.gy,
+            mdef.bx,
+            mdef.by,
+            mdef.wx,
+            mdef.wy,
+            max_nits=transform.peak_nits,
+            min_nits=0.005,
+        )
+        if is_hdr_master
+        else None
     )
     gama_atom_bytes = (
         fin.build_qt_gama_atom(preset.qt_gamma_atom)
@@ -1690,7 +1697,7 @@ def convert_ai_to_di(
         fin.build_qt_clli_atom(
             int(round(measured_max_cll_nits)), int(round(measured_max_fall_nits))
         )
-        if preset.encoding_kind in ("hdr_pq", "hdr_hlg")
+        if is_hdr_master
         else None
     )
     qt_atoms_injected = False
@@ -1698,7 +1705,7 @@ def convert_ai_to_di(
         atoms_to_inject: List[bytes] = []
         if gama_atom_bytes is not None:
             atoms_to_inject.append(gama_atom_bytes)
-        if preset.encoding_kind in ("hdr_pq", "hdr_hlg") or out_path.suffix.lower() == ".mov":
+        if mdcv_atom_bytes is not None:
             atoms_to_inject.append(mdcv_atom_bytes)
         if clli_atom_bytes is not None:
             atoms_to_inject.append(clli_atom_bytes)
@@ -1719,7 +1726,7 @@ def convert_ai_to_di(
     mid_back = transform.inverse_di_to_display(mid_di)
     midgray_roundtrip_err = float(np.max(np.abs(mid_back - mid_in_sig)))
 
-    # 配套 Sidecar 1: 监看还原 .cube 3D LUT
+    # 配套 Sidecar 1: 监看还原 .cube 3D LUT（默认 65^3 保证相机 Log 极暗部波形平滑无折线黑切）
     lut_path_str: Optional[str] = None
     lut_tetra_mae: Optional[float] = None
     lut_neutral_mae: Optional[float] = None
@@ -1732,12 +1739,12 @@ def convert_ai_to_di(
             size=cfg.lut_size,
         )
         lut_path_str = str(lut_path)
-        gray = np.linspace(0.05, 0.95, 32)[:, None].repeat(3, axis=1)[None, :, :]
+        gray = np.linspace(0.005, 0.95, 48)[:, None].repeat(3, axis=1)[None, :, :]
         gray_di = transform.forward_display_to_di(gray)
         gray_via_lut = cm.apply_tetrahedral_lut3d(gray_di, lut_arr)
         lut_neutral_mae = float(np.mean(np.abs(gray_via_lut - gray)))
 
-        probes = np.linspace(0.08, 0.90, 10)
+        probes = np.linspace(0.02, 0.90, 10)
         rr, gg, bb = np.meshgrid(probes, probes, probes, indexing="ij")
         sample_disp = np.stack([rr, gg, bb], axis=-1)
         sample_di = transform.forward_display_to_di(sample_disp)
@@ -1814,8 +1821,9 @@ def convert_ai_to_di(
             *preset.nclc_hint, is_mp4_nclx=(codec == "hevc10")
         ).hex(),
         "pasp": fin.build_qt_pasp_atom(1, 1).hex(),
-        "mdcv_st2086": mdcv_atom_bytes.hex(),
     }
+    if mdcv_atom_bytes is not None:
+        qt_atoms["mdcv_st2086"] = mdcv_atom_bytes.hex()
     if gama_atom_bytes is not None:
         qt_atoms["gama"] = gama_atom_bytes.hex()
     if clli_atom_bytes is not None:
